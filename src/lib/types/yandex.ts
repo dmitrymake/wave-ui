@@ -105,6 +105,19 @@ export interface YandexMutationResponse {
   status?: string;
 }
 
+/** Yandex OAuth Device Flow: show this URL/code, then poll for confirmation. */
+export interface YandexDeviceAuthStart {
+  verification_url: string;
+  user_code: string;
+  expires_in: number;
+  interval: number;
+}
+
+export interface YandexDeviceAuthPoll {
+  status: "pending" | "authorized";
+  uid?: string;
+}
+
 // ─── Yandex Content Header ───
 
 export type YandexHeaderData = (YandexPlaylist | YandexArtist | YandexAlbum) & {

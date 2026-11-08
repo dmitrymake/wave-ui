@@ -171,13 +171,17 @@ class MetadataCache:
 
 
 class Catalog:
-    def __init__(self, token_file, metadata, client_factory=None):
+    def __init__(self, token_file, metadata, client_factory=None, device_client_factory=None):
         self.token_file = Path(token_file)
         self.metadata = metadata
         self.lock = RLock()
         self.client_factory = client_factory or (lambda token: Client(token, request=Request(timeout=10)))
+        self.device_client_factory = device_client_factory or (
+            lambda: Client(request=Request(timeout=10)))
         self.client = None
         self.uid = ""
+        self.device_client = None
+        self.device_code = None
 
     @staticmethod
     def _upstream(function, *args, **kwargs):
@@ -237,6 +241,30 @@ class Catalog:
                 temporary.unlink(missing_ok=True)
             self.client, self.uid = candidate, uid
             return uid
+
+    def start_device_auth(self):
+        """Start Yandex OAuth Device Flow without requiring a pasted token."""
+        with self.lock:
+            client = self.device_client_factory()
+            code = self._upstream(client.request_device_code)
+            self.device_client, self.device_code = client, code
+            return {"verification_url": code.verification_url, "user_code": code.user_code,
+                    "expires_in": code.expires_in, "interval": code.interval}
+
+    def poll_device_auth(self):
+        """Poll one device-flow step and persist the token when the user confirms."""
+        with self.lock:
+            if self.device_client is None or self.device_code is None:
+                raise ApiError(400, "Start Yandex authorization first")
+            try:
+                token = self._upstream(self.device_client.poll_device_token, self.device_code.device_code)
+            except Exception:
+                self.device_client, self.device_code = None, None
+                raise
+            if token is None:
+                return {"status": "pending"}
+            self.device_client, self.device_code = None, None
+            return {"status": "authorized", "uid": self.save_token(token.access_token)}
 
     def tracks(self, ids):
         if not ids:

@@ -8,7 +8,11 @@ import { fetchWithTimeout } from "./http";
 import { HTTP_CONFIG } from "./constants";
 import { MSG } from "./messages";
 import { logger } from "./logger";
-import type { YandexStatusResponse } from "./types/yandex";
+import type {
+  YandexDeviceAuthPoll,
+  YandexDeviceAuthStart,
+  YandexStatusResponse,
+} from "./types/yandex";
 
 export const YandexService = {
   async checkYandexAuth(): Promise<boolean> {
@@ -46,6 +50,14 @@ export const YandexService = {
       yandexAuthStatus.set(false);
       return false;
     }
+  },
+
+  async startDeviceAuth(): Promise<YandexDeviceAuthStart> {
+    return await YandexApi.request<YandexDeviceAuthStart>("start_device_auth", {}, "POST");
+  },
+
+  async pollDeviceAuth(): Promise<YandexDeviceAuthPoll> {
+    return await YandexApi.request<YandexDeviceAuthPoll>("poll_device_auth", {}, "POST");
   },
 
   async getYandexDebugDump(): Promise<Record<string, unknown>> {

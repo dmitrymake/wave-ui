@@ -14,13 +14,14 @@ import signal
 from threading import Thread
 from urllib.parse import urlparse
 
-from yandex_audio import AudioCache, byte_range
+from yandex_audio import AudioCache, byte_range, MAX_TRACK_BYTES
 from yandex_client import ApiError, Catalog, MetadataCache, format_track, identifier, offset_value
 from yandex_player import WavePlayer
 
 READ_ACTIONS = {"status", "search", "get_landing", "get_stations_dashboard", "get_playlists", "get_playlist_tracks",
                 "get_artist_details", "get_album_details", "get_favorites_ids", "get_meta", "get_state"}
-POST_ACTIONS = {"save_token", "play_playlist", "add_tracks", "feedback_skip", "batch_get_meta", "prepare_track"}
+POST_ACTIONS = {"save_token", "start_device_auth", "poll_device_auth", "play_playlist", "add_tracks",
+                "feedback_skip", "batch_get_meta", "prepare_track"}
 # Existing installed frontends use GET for these controls. Retain that contract;
 # JSON/token imports still require POST. The public PHP endpoint is trusted-LAN only.
 CONTROL_ACTIONS = {"play_station", "play_track", "stop_daemon", "like", "dislike"}
@@ -84,6 +85,13 @@ class MusicBridge:
             uid = self.catalog.save_token(params.get("token"))
             self.player.account_changed(uid)
             return {"status": "ok"}
+        if action == "start_device_auth":
+            return self.catalog.start_device_auth()
+        if action == "poll_device_auth":
+            result = self.catalog.poll_device_auth()
+            if result.get("status") == "authorized":
+                self.player.account_changed(result["uid"])
+            return result
         if action == "get_state":
             return self.player.snapshot()
         if action == "stop_daemon":
@@ -106,7 +114,9 @@ class MusicBridge:
         if action == "get_favorites_ids":
             return {"ids": self.catalog.favorites()}
         if action == "prepare_track":
-            self.audio.prepare(identifier(params.get("track_id")))
+            # Resolve and verify the CDN link, but do not wait for the whole MP3.
+            # MPD starts reading immediately; the stream handler relays and caches.
+            self.audio.ensure_ready(identifier(params.get("track_id")))
             return {"status": "ready"}
         if action == "play_station":
             return self.player.start_station(params.get("station"))
@@ -191,48 +201,139 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self):
-        headers_sent = False
+        self._headers_sent = False
         try:
             match = re.fullmatch(r"/yandex/stream/(\d{1,24})", urlparse(self.path).path)
             if not match:
                 raise ApiError(404, "Not found")
-            with self.server.bridge.audio.open(match[1]) as stream:
-                size = os.fstat(stream.fileno()).st_size
-                start, end, partial = byte_range(self.headers.get("Range"), size)
-                self.send_response(206 if partial else 200)
-                self.send_header("Content-Type", "audio/mpeg")
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Content-Length", str(end - start + 1))
-                self.send_header("Cache-Control", "private, no-store")
-                if partial:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-                self.end_headers()
-                headers_sent = True
-                if self.command == "HEAD":
-                    return
-                stream.seek(start)
-                remaining = end - start + 1
-                while remaining:
-                    chunk = stream.read(min(64 * 1024, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
+            audio = self.server.bridge.audio
+            if audio.cached_path(match[1]) is not None:
+                try:
+                    self._serve_cached(match[1], audio)
+                except ApiError as error:
+                    # The cache entry can be evicted between the fast-path check
+                    # and opening it. Fall back to the CDN instead of failing.
+                    if self._headers_sent or error.status != 503:
+                        raise
+                    self._serve_proxy(match[1], audio)
+            else:
+                self._serve_proxy(match[1], audio)
         except ApiError as error:
-            if not headers_sent:
-                if error.status == 416:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                else:
-                    self._json(error.status, {"error": str(error)})
+            if not self._headers_sent:
+                self._json(error.status, {"error": str(error)})
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as error:
             logging.warning("Yandex audio request failed (%s)", type(error).__name__)
-            if not headers_sent:
+            if not self._headers_sent:
                 self._json(502, {"error": "Yandex audio is unavailable"})
+
+    def _serve_cached(self, track_id, audio):
+        with audio.open_cached(track_id) as stream:
+            size = os.fstat(stream.fileno()).st_size
+            try:
+                start, end, partial = byte_range(self.headers.get("Range"), size)
+            except ApiError as error:
+                if error.status != 416:
+                    raise
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                self._headers_sent = True
+                return
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Cache-Control", "private, no-store")
+            if partial:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            self._headers_sent = True
+            if self.command == "HEAD":
+                return
+            stream.seek(start)
+            remaining = end - start + 1
+            while remaining:
+                chunk = stream.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
+    def _serve_proxy(self, track_id, audio):
+        range_header = self.headers.get("Range")
+        headers = {"Range": range_header} if range_header else None
+        response = None
+        try:
+            response = audio.open_upstream(track_id, headers=headers)
+            if response.status_code in (403, 410):
+                response.close()
+                response = audio.open_upstream(track_id, headers=headers, refresh=True)
+            if response.status_code == 416:
+                self.send_response(416)
+                content_range = response.headers.get("Content-Range")
+                if content_range:
+                    self.send_header("Content-Range", content_range)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                self._headers_sent = True
+                return
+            if response.status_code not in (200, 206):
+                raise ApiError(502, "Yandex audio is temporarily unavailable")
+            length = response.headers.get("Content-Length")
+            content_range = response.headers.get("Content-Range")
+            logging.info("Yandex stream track=%s range=%s status=%s length=%s content_range=%s",
+                         track_id, range_header, response.status_code, length, content_range)
+            self.send_response(response.status_code)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Accept-Ranges", "bytes")
+            if length is not None:
+                self.send_header("Content-Length", length)
+            if content_range is not None:
+                self.send_header("Content-Range", content_range)
+            self.send_header("Cache-Control", "private, no-store")
+            self.end_headers()
+            self._headers_sent = True
+            if self.command == "HEAD":
+                return
+            writer = None
+            if self._cacheable(response, range_header):
+                writer = audio.begin_stream_cache(track_id)
+            try:
+                for chunk in response.iter_content(64 * 1024):
+                    if not chunk:
+                        continue
+                    self.wfile.write(chunk)
+                    if writer is not None and not writer.write(chunk):
+                        writer = None
+                if writer is not None:
+                    writer.complete()
+                    writer = None
+            finally:
+                if writer is not None:
+                    writer.abort()
+        finally:
+            if response is not None:
+                response.close()
+
+    @staticmethod
+    def _cacheable(response, range_header):
+        if response.status_code == 200:
+            if range_header:
+                return False
+            try:
+                length = int(response.headers.get("Content-Length") or 0)
+            except ValueError:
+                return False
+            return 0 < length <= MAX_TRACK_BYTES
+        if response.status_code != 206:
+            return False
+        match = re.fullmatch(r"bytes 0-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+        if not match:
+            return False
+        return int(match[1]) + 1 == int(match[2]) and int(match[2]) <= MAX_TRACK_BYTES
 
 
 def main():

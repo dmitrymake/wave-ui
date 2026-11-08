@@ -243,8 +243,10 @@ class WavePlayer:
                 entries = self._novel(batch["entries"], history)
             if not entries:
                 raise ApiError(502, "Yandex returned only recently played tracks; try another wave")
-            # Resolve/cache the first playable track BEFORE replacing the MPD queue.
-            self.audio.prepare(entries[0]["track"]["id"])
+            # Resolve and verify the first CDN link BEFORE replacing the MPD queue.
+            # The audio body is relayed on MPD's first request; waiting for the
+            # whole MP3 here was the main source of multi-second starts.
+            self.audio.ensure_ready(entries[0]["track"]["id"])
             context = "My Vibe" if seeds == ["user:onyourwave"] else "Vibe: " + seeds[-1].split(":", 1)[1]
             self._activate(generation, entries, "station", context, seeds, batch["session_id"], deadline=deadline)
             return {"status": "started", "context": context, "tracks": len(entries)}
@@ -262,7 +264,7 @@ class WavePlayer:
         generation = self._begin()
         try:
             self.catalog.metadata.remember(clean)
-            self.audio.prepare(clean[0]["id"])
+            self.audio.ensure_ready(clean[0]["id"])
             entries = [{"track": track, "session_id": None, "batch_id": None} for track in clean]
             self._activate(generation, entries, "static", str(context or "Yandex Playlist")[:200], source=source,
                            deadline=deadline)
@@ -341,8 +343,9 @@ class WavePlayer:
         if not append:
             return self.start_playlist(tracks, "Single Track", deadline=deadline)
         # play_track&append=1 must append immediately: the frontend resolves its
-        # stable MPD id and moves it with moveid/playid.
-        self.audio.prepare(tracks[0]["id"])
+        # stable MPD id and moves it with moveid/playid. Verify the link only;
+        # MPD reads the body through the streaming proxy.
+        self.audio.ensure_ready(tracks[0]["id"])
         with self.lock:
             if self.clock() > deadline:
                 raise ApiError(504, "Yandex audio took too long to prepare; try again")

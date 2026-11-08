@@ -2,11 +2,14 @@
 <!-- Copyright (c) 2025 dmitrymake -->
 <script lang="ts">
   import Card from "../../ui/Card.svelte";
+  import { onDestroy } from "svelte";
   import { fade } from "svelte/transition";
   import { MOTION } from "../../../lib/transitions";
   import { showToast } from "../../../lib/store";
+  import { MSG } from "../../../lib/messages";
   import { isYandexEnabled, yandexAuthStatus } from "../../../lib/stores/yandex";
   import { YandexService } from "../../../lib/yandexService";
+  import type { YandexDeviceAuthStart } from "../../../lib/types/yandex";
   import Toggle from "../../ui/Toggle.svelte";
   import Input from "../../ui/Input.svelte";
   import Button from "../../ui/Button.svelte";
@@ -14,6 +17,63 @@
 
   let inputToken = $state("");
   let isChecking = $state(false);
+  let deviceBusy = $state(false);
+  let deviceAuth = $state<YandexDeviceAuthStart | null>(null);
+  let deviceStatus = $state<"idle" | "waiting" | "authorized" | "expired">("idle");
+  let deviceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function stopDevicePolling() {
+    if (deviceTimer) clearTimeout(deviceTimer);
+    deviceTimer = null;
+  }
+
+  function scheduleDevicePoll(deadline: number) {
+    stopDevicePolling();
+    const interval = Math.max(2, deviceAuth?.interval || 5) * 1000;
+    deviceTimer = setTimeout(async () => {
+      if (deviceStatus !== "waiting") return;
+      if (Date.now() >= deadline) {
+        deviceStatus = "expired";
+        deviceTimer = null;
+        return;
+      }
+      try {
+        const result = await YandexService.pollDeviceAuth();
+        if (result.status === "authorized") {
+          deviceStatus = "authorized";
+          deviceAuth = null;
+          yandexAuthStatus.set(true);
+          showToast(MSG.YANDEX_CONNECTED, "success");
+          stopDevicePolling();
+          return;
+        }
+      } catch (e) {
+        deviceStatus = "expired";
+        showToast(e instanceof Error ? e.message : MSG.YANDEX_INVALID_TOKEN, "error");
+        stopDevicePolling();
+        return;
+      }
+      scheduleDevicePoll(deadline);
+    }, interval);
+  }
+
+  async function startDeviceAuth() {
+    if (deviceBusy || deviceStatus === "waiting") return;
+    deviceBusy = true;
+    deviceStatus = "idle";
+    try {
+      const result = await YandexService.startDeviceAuth();
+      deviceAuth = result;
+      deviceStatus = "waiting";
+      scheduleDevicePoll(Date.now() + result.expires_in * 1000);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : MSG.YANDEX_INVALID_TOKEN, "error");
+    } finally {
+      deviceBusy = false;
+    }
+  }
+
+  onDestroy(stopDevicePolling);
 
   let diagOpen = $state(false);
   let diagLoading = $state(false);
@@ -79,6 +139,30 @@
           <span class="badge badge--danger">Not Connected</span>
         {/if}
       </div>
+
+      <div class="separator" in:fade={{ duration: MOTION.fast }}></div>
+
+      <div class="row space-between" in:fade={{ duration: MOTION.fast }}>
+        <span class="row-label">Quick Connect</span>
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={deviceBusy || deviceStatus === "waiting"}
+          onclick={startDeviceAuth}
+        >
+          {deviceBusy ? "Starting…" : deviceStatus === "waiting" ? "Waiting…" : "Connect with Yandex"}
+        </Button>
+      </div>
+      {#if deviceStatus === "waiting" && deviceAuth}
+        <p class="hint" in:fade={{ duration: MOTION.fast }}>
+          Open <a href={deviceAuth.verification_url} target="_blank" rel="noreferrer">{deviceAuth.verification_url}</a>
+          and enter code <strong>{deviceAuth.user_code}</strong>. This page checks automatically.
+        </p>
+      {:else if deviceStatus === "authorized"}
+        <p class="hint" in:fade={{ duration: MOTION.fast }}>Connected with Yandex. The token is stored on the device.</p>
+      {:else if deviceStatus === "expired"}
+        <p class="hint" in:fade={{ duration: MOTION.fast }}>The code expired. Try again.</p>
+      {/if}
 
       <div class="separator" in:fade={{ duration: MOTION.fast }}></div>
 

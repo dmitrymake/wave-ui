@@ -135,7 +135,7 @@ class PlayerTests(unittest.TestCase):
         self.assertEqual(len(self.mpd.rows), 5)
         self.assertTrue(all(row["file"].startswith(STREAM_BASE) for row in self.mpd.rows))
         self.assertEqual([e["type"] for e in self.events()], ["radioStarted", "trackStarted"])
-        self.audio.prepare.assert_called_once_with("1")
+        self.audio.ensure_ready.assert_called_once_with("1")
 
     def test_skip_has_exactly_one_terminal_event_and_correct_batch(self):
         self.start()
@@ -229,7 +229,7 @@ class PlayerTests(unittest.TestCase):
 
     def test_stop_supersedes_a_start_still_preparing_audio(self):
         self.mpd.addid("Music/old.flac")
-        self.audio.prepare.side_effect = lambda _: self.player.stop()
+        self.audio.ensure_ready.side_effect = lambda _: self.player.stop()
         with self.assertRaises(ApiError) as caught:
             self.start()
         self.assertEqual(caught.exception.status, 409)
@@ -238,7 +238,7 @@ class PlayerTests(unittest.TestCase):
 
     def test_failed_first_audio_does_not_change_queue(self):
         self.mpd.addid("Music/old.flac")
-        self.audio.prepare.side_effect = ApiError(502, "No audio")
+        self.audio.ensure_ready.side_effect = ApiError(502, "No audio")
         with self.assertRaises(ApiError):
             self.start()
         self.assertEqual(self.mpd.rows[0]["file"], "Music/old.flac")
@@ -247,7 +247,7 @@ class PlayerTests(unittest.TestCase):
         self.mpd.addid("Music/old.flac")
         def slow_prepare(_):
             self.now += 70
-        self.audio.prepare.side_effect = slow_prepare
+        self.audio.ensure_ready.side_effect = slow_prepare
         with self.assertRaises(ApiError) as caught:
             self.start()
         self.assertEqual(caught.exception.status, 504)
@@ -420,6 +420,25 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(self.token_file.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.token_file.read_text(), "new-token")
 
+    def test_device_auth_starts_with_a_url_and_saves_only_a_confirmed_token(self):
+        device = Mock()
+        code = SimpleNamespace(verification_url="https://ya.ru/device", user_code="ABCD1234",
+                               expires_in=300, interval=5, device_code="device-code")
+        device.request_device_code.return_value = code
+        device.poll_device_token.return_value = None
+        self.catalog.device_client_factory = lambda: device
+        started = self.catalog.start_device_auth()
+        self.assertEqual(started, {"verification_url": "https://ya.ru/device", "user_code": "ABCD1234",
+                                   "expires_in": 300, "interval": 5})
+        self.assertNotIn("token", started)
+        self.assertEqual(self.token_file.read_text(), "old-token")
+        self.assertEqual(self.catalog.poll_device_auth(), {"status": "pending"})
+        device.poll_device_token.return_value = SimpleNamespace(access_token="new-token")
+        self.assertEqual(self.catalog.poll_device_auth(), {"status": "authorized", "uid": "123"})
+        self.assertEqual(self.token_file.read_text(), "new-token")
+        with self.assertRaises(ApiError):
+            self.catalog.poll_device_auth()
+
     def test_empty_token_file_means_disconnected(self):
         self.token_file.write_text("")
         self.assertEqual(self.catalog.status(), {"authorized": False})
@@ -534,9 +553,9 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(caught.exception.status, 405)
         self.catalog.save_token.assert_not_called()
 
-    def test_prepare_track_caches_audio_without_changing_mpd_playback(self):
+    def test_prepare_track_verifies_audio_without_changing_mpd_playback(self):
         self.assertEqual(self.bridge.dispatch("prepare_track", {"track_id": "123"}, "POST"), {"status": "ready"})
-        self.audio.prepare.assert_called_once_with("123")
+        self.audio.ensure_ready.assert_called_once_with("123")
         self.player.play_track.assert_not_called()
         self.player.start_station.assert_not_called()
         with self.assertRaises(ApiError) as caught:

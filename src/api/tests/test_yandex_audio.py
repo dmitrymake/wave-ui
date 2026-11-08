@@ -8,7 +8,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from threading import Thread
+import time
+from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -111,6 +112,66 @@ class AudioTests(unittest.TestCase):
                 self.audio.prepare(value)
         self.fetch.assert_not_called()
 
+    def test_cached_track_never_waits_for_an_unrelated_download_lock(self):
+        (Path(self.temp.name) / "3.mp3").write_bytes(b"cached")
+        started, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def fetch(url, **_kwargs):
+            if url.endswith("/1"):
+                started.set()
+                release.wait(2)
+            return response()
+
+        self.catalog.direct_link.side_effect = lambda tid: f"https://cdn.storage.yandex.net/{tid}"
+        self.fetch.side_effect = fetch
+        download = Thread(target=lambda: self.audio.prepare("1"))
+        download.start()
+        self.assertTrue(started.wait(2))
+        before = time.monotonic()
+        self.assertEqual(self.audio.prepare("3").read_bytes(), b"cached")
+        self.assertLess(time.monotonic() - before, 0.5)
+        release.set()
+        download.join(2)
+        self.assertFalse(download.is_alive())
+
+    def test_two_uncached_tracks_download_without_a_global_lock(self):
+        slow_started, fast_started, release = Event(), Event(), Event()
+        self.addCleanup(release.set)
+
+        def fetch(url, **_kwargs):
+            if url.endswith("/1"):
+                slow_started.set()
+                release.wait(2)
+            else:
+                fast_started.set()
+            return response()
+
+        self.catalog.direct_link.side_effect = lambda tid: f"https://cdn.storage.yandex.net/{tid}"
+        self.fetch.side_effect = fetch
+        slow = Thread(target=lambda: self.audio.prepare("1"))
+        slow.start()
+        self.assertTrue(slow_started.wait(2))
+        fast = Thread(target=lambda: self.audio.prepare("2"))
+        fast.start()
+        # The second download must start while the first one is blocked in fetch.
+        self.assertTrue(fast_started.wait(1))
+        release.set()
+        slow.join(2)
+        fast.join(2)
+        self.assertFalse(slow.is_alive() or fast.is_alive())
+
+    def test_ensure_ready_probes_the_cdn_without_caching_the_whole_track(self):
+        self.audio.ensure_ready("123")
+        self.catalog.direct_link.assert_called_once_with("123")
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertEqual(self.fetch.call_args.kwargs["headers"], {"Range": "bytes=0-0"})
+        self.assertFalse((Path(self.temp.name) / "123.mp3").exists())
+        # A recent successful probe is reused while both the link and readiness TTLs live.
+        self.audio.ensure_ready("123")
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertEqual(len(list(Path(self.temp.name).glob("*.part"))), 0)
+
     def test_range_forms(self):
         self.assertEqual(byte_range(None, 100), (0, 99, False))
         self.assertEqual(byte_range("bytes=10-19", 100), (10, 19, True))
@@ -161,6 +222,44 @@ class HttpTests(unittest.TestCase):
         self.assertEqual((code, body), (206, b""))
         self.assertEqual(headers["Content-Length"], "2")
         self.catalog.direct_link.assert_not_called()
+
+    def test_uncached_stream_is_proxied_and_written_through_to_cache(self):
+        self.catalog.direct_link.return_value = "https://cdn.storage.yandex.net/get-mp3/signed-token"
+        self.audio.fetch = Mock(return_value=response(
+            b"proxy-audio", status=206, **{"Content-Range": "bytes 0-10/11"}))
+        code, headers, body = self.request("GET", "/yandex/stream/999", headers={"Range": "bytes=0-"})
+        self.assertEqual((code, body), (206, b"proxy-audio"))
+        self.assertEqual(headers["Content-Range"], "bytes 0-10/11")
+        self.assertEqual(headers["Accept-Ranges"], "bytes")
+        cached = Path(self.temp.name) / "999.mp3"
+        for _ in range(50):
+            if cached.exists():
+                break
+            time.sleep(0.01)
+        self.assertEqual(cached.read_bytes(), b"proxy-audio")
+        self.assertEqual(list(Path(self.temp.name).glob("*.part")), [])
+
+    def test_seek_range_is_proxied_without_overwriting_the_cache(self):
+        self.catalog.direct_link.return_value = "https://cdn.storage.yandex.net/get-mp3/signed-token"
+        self.audio.fetch = Mock(return_value=response(
+            b"23", status=206, **{"Content-Range": "bytes 2-3/6"}))
+        code, headers, body = self.request("GET", "/yandex/stream/999", headers={"Range": "bytes=2-3"})
+        self.assertEqual((code, body), (206, b"23"))
+        self.assertEqual(headers["Content-Range"], "bytes 2-3/6")
+        self.assertFalse((Path(self.temp.name) / "999.mp3").exists())
+
+    def test_expired_cdn_link_is_refreshed_once(self):
+        self.catalog.direct_link.side_effect = [
+            "https://cdn.storage.yandex.net/get-mp3/first",
+            "https://cdn.storage.yandex.net/get-mp3/second",
+        ]
+        self.audio.fetch = Mock(side_effect=[
+            response(status=403),
+            response(b"fresh", status=206, **{"Content-Range": "bytes 0-4/5"}),
+        ])
+        code, headers, body = self.request("GET", "/yandex/stream/999", headers={"Range": "bytes=0-"})
+        self.assertEqual((code, body), (206, b"fresh"))
+        self.assertEqual(self.catalog.direct_link.call_count, 2)
 
     def test_unsatisfiable_range_has_a_valid_content_range(self):
         code, headers, body = self.request("GET", "/yandex/stream/123", headers={"Range": "bytes=99-"})

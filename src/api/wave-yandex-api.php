@@ -36,7 +36,8 @@ $action = $_GET['action'] ?? '';
 $readActions = ['status', 'search', 'get_landing', 'get_stations_dashboard', 'get_playlists',
                 'get_playlist_tracks', 'get_artist_details', 'get_album_details', 'get_favorites_ids',
                 'get_meta', 'get_state'];
-$postActions = ['save_token', 'play_playlist', 'add_tracks', 'feedback_skip', 'batch_get_meta', 'prepare_track'];
+$postActions = ['save_token', 'start_device_auth', 'poll_device_auth', 'play_playlist', 'add_tracks',
+                'feedback_skip', 'batch_get_meta', 'prepare_track'];
 // GET controls are retained for compatibility with already-installed frontends.
 $controlActions = ['play_station', 'play_track', 'stop_daemon', 'like', 'dislike'];
 if ($action === 'debug_dump') failYandexRequest(403, 'debug_dump disabled');
