@@ -1,13 +1,23 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!-- Copyright (c) 2026 dmitrymake -->
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import Card from "../../ui/Card.svelte";
   import Toggle from "../../ui/Toggle.svelte";
+  import Input from "../../ui/Input.svelte";
   import Button from "../../ui/Button.svelte";
   import { YoutubeApi } from "../../../lib/youtube";
   import { YoutubeService } from "../../../lib/youtubeService";
   import { isYoutubeEnabled, youtubeStatus, youtubeSettingsVersion } from "../../../lib/stores/youtube";
   import { showToast } from "../../../lib/store";
+  import type { YoutubeDeviceAuthStart } from "../../../lib/types/youtube";
+
+  let clientId = $state("");
+  let clientSecret = $state("");
+  let deviceBusy = $state(false);
+  let deviceAuth = $state<YoutubeDeviceAuthStart | null>(null);
+  let deviceStatus = $state<"idle" | "waiting" | "authorized" | "expired">("idle");
+  let deviceTimer: ReturnType<typeof setTimeout> | null = null;
 
   let auth = $state("");
   let busy = $state(false);
@@ -20,10 +30,83 @@
   let savingFilters = $state(false);
   let loadSequence = 0;
 
+  const canStartOAuth = $derived(
+    !deviceBusy && deviceStatus !== "waiting" && !busy && (
+      Boolean($youtubeStatus.hasOAuthClient && !clientId.trim() && !clientSecret.trim())
+      || (Boolean(clientId.trim()) && Boolean(clientSecret.trim()))
+    ),
+  );
+
+  function stopDevicePolling() {
+    if (deviceTimer) clearTimeout(deviceTimer);
+    deviceTimer = null;
+  }
+
+  function cancelDeviceAuth() {
+    stopDevicePolling();
+    deviceAuth = null;
+    deviceStatus = "idle";
+  }
+
+  function scheduleDevicePoll(deadline: number, intervalSec?: number) {
+    stopDevicePolling();
+    const interval = Math.max(2, intervalSec ?? deviceAuth?.interval ?? 5) * 1000;
+    deviceTimer = setTimeout(async () => {
+      if (deviceStatus !== "waiting") return;
+      if (Date.now() >= deadline) {
+        deviceStatus = "expired";
+        deviceAuth = null;
+        deviceTimer = null;
+        return;
+      }
+      try {
+        const result = await YoutubeService.pollDeviceAuth();
+        if (result.status === "authorized") {
+          deviceStatus = "authorized";
+          deviceAuth = null;
+          clientId = "";
+          clientSecret = "";
+          error = "";
+          showToast("YouTube Music connected", "success");
+          stopDevicePolling();
+          return;
+        }
+        scheduleDevicePoll(deadline, result.interval);
+      } catch (e) {
+        deviceStatus = "expired";
+        deviceAuth = null;
+        showToast(e instanceof Error ? e.message : "Google authorization failed", "error");
+        stopDevicePolling();
+      }
+    }, interval);
+  }
+
+  async function startDeviceAuth() {
+    if (!canStartOAuth) return;
+    deviceBusy = true;
+    deviceStatus = "idle";
+    try {
+      const result = await YoutubeService.startDeviceAuth(clientId, clientSecret);
+      deviceAuth = result;
+      deviceStatus = "waiting";
+      scheduleDevicePoll(Date.now() + result.expiresIn * 1000, result.interval);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : "Could not start Google authorization", "error");
+    } finally {
+      deviceBusy = false;
+    }
+  }
+
+  onDestroy(stopDevicePolling);
+
   $effect(() => {
     const enabled = $isYoutubeEnabled;
     if (enabled) void loadConnection();
-    return () => { loadSequence++; };
+    else cancelDeviceAuth();
+    return () => {
+      loadSequence++;
+      stopDevicePolling();
+    };
   });
 
   async function loadConnection() {
@@ -52,6 +135,7 @@
   async function connect() {
     if (!auth.trim() || busy) return;
     busy = true;
+    cancelDeviceAuth();
     try {
       if (await YoutubeService.saveAuth(auth)) { auth = ""; error = ""; }
     } finally { busy = false; }
@@ -59,6 +143,7 @@
 
   async function disconnect() {
     busy = true;
+    cancelDeviceAuth();
     try {
       await YoutubeService.disconnect();
       auth = "";
@@ -98,31 +183,91 @@
           {loading ? "Checking…" : $youtubeStatus.authorized ? "Connected" : "Not Connected"}
         </span>
       </div>
-      {#if $youtubeStatus.accountName}<p class="hint">{$youtubeStatus.accountName}</p>{/if}
+      {#if $youtubeStatus.accountName}
+        <p class="hint">
+          {$youtubeStatus.accountName}{$youtubeStatus.authMethod === "oauth"
+            ? " · Google OAuth"
+            : $youtubeStatus.authMethod === "browser"
+              ? " · Browser session"
+              : ""}
+        </p>
+      {/if}
       {#if error}
         <p class="error" role="alert">{error}</p>
         <Button variant="secondary" size="sm" disabled={loading} onclick={loadConnection}>Retry connection</Button>
       {/if}
+
       <div class="separator"></div>
-      <label class="row-label" for="youtube-auth">Browser session</label>
-      <textarea id="youtube-auth" bind:value={auth} rows="3" spellcheck="false" autocomplete="off"
-        placeholder="Paste browser.json or authenticated request headers…" disabled={busy}></textarea>
+      <span class="row-label">Quick Connect (Google OAuth)</span>
+      <div class="row">
+        <span class="row-label">Client ID</span>
+        <div class="input-group">
+          <Input
+            bind:value={clientId}
+            placeholder={$youtubeStatus.hasOAuthClient ? "Saved on device (leave empty to reuse)" : "Google OAuth Client ID…"}
+            ariaLabel="Google OAuth Client ID"
+            autocomplete="off"
+            disabled={deviceBusy || deviceStatus === "waiting"}
+          />
+        </div>
+      </div>
+      <div class="row">
+        <span class="row-label">Client Secret</span>
+        <div class="input-group">
+          <Input
+            type="password"
+            bind:value={clientSecret}
+            placeholder={$youtubeStatus.hasOAuthClient ? "Saved on device (leave empty to reuse)" : "Google OAuth Client Secret…"}
+            ariaLabel="Google OAuth Client Secret"
+            autocomplete="off"
+            disabled={deviceBusy || deviceStatus === "waiting"}
+          />
+        </div>
+      </div>
       <div class="row-gap">
-        <Button variant="primary" size="sm" disabled={busy || !auth.trim()} onclick={connect}>
-          {busy ? "Checking…" : "Connect"}
+        <Button variant="primary" size="sm" disabled={!canStartOAuth} onclick={startDeviceAuth}>
+          {deviceBusy ? "Starting…" : deviceStatus === "waiting" ? "Waiting…" : "Connect with Google"}
         </Button>
+        {#if deviceStatus === "waiting"}
+          <Button variant="secondary" size="sm" onclick={cancelDeviceAuth}>Cancel</Button>
+        {/if}
         {#if $youtubeStatus.authorized}
           <Button variant="secondary" size="sm" disabled={busy} onclick={disconnect}>Disconnect</Button>
         {/if}
       </div>
+      {#if deviceStatus === "waiting" && deviceAuth}
+        <p class="hint" role="status">
+          Open <a href={deviceAuth.verificationUrl} target="_blank" rel="noreferrer">{deviceAuth.verificationUrl}</a>
+          and enter code <strong class="oauth-code">{deviceAuth.userCode}</strong>. This page checks automatically.
+        </p>
+      {:else if deviceStatus === "authorized"}
+        <p class="hint" role="status">Connected with Google. The refresh token is stored on the moOde device.</p>
+      {:else if deviceStatus === "expired"}
+        <p class="hint" role="status">Authorization expired or was cancelled. Try again.</p>
+      {/if}
       <p class="hint">
-        Use the headers of a signed-in request from music.youtube.com or a browser.json file.
-        The session is saved only on the moOde device.
-        <a href="https://ytmusicapi.readthedocs.io/en/stable/setup/browser.html" target="_blank" rel="noreferrer">Connection instructions</a>
+        In <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer">Google Cloud Console</a>,
+        enable <strong>YouTube Data API v3</strong> and create an OAuth client ID of type <strong>TVs and Limited Input devices</strong>.
+        Tokens refresh automatically on the device.
+      </p>
+
+      <div class="separator"></div>
+      <label class="row-label" for="youtube-auth">Browser session (optional fallback)</label>
+      <textarea id="youtube-auth" bind:value={auth} rows="3" spellcheck="false" autocomplete="off"
+        placeholder="Paste browser.json or authenticated request headers…" disabled={busy}></textarea>
+      <div class="row-gap">
+        <Button variant="secondary" size="sm" disabled={busy || !auth.trim()} onclick={connect}>
+          {busy ? "Checking…" : "Connect session"}
+        </Button>
+      </div>
+      <p class="hint">
+        Use signed-in headers from music.youtube.com if age-restricted or cookie-gated tracks fail without cookies.
+        <a href="https://ytmusicapi.readthedocs.io/en/stable/setup/browser.html" target="_blank" rel="noreferrer">Browser session instructions</a>
       </p>
       {#if $youtubeStatus.authorized && !$youtubeStatus.playbackReady}
         <p class="error" role="status">Browsing is connected. Playback needs Deno 2.3+ or Node.js 22+ installed on moOde.</p>
       {/if}
+
       <div class="separator"></div>
       <div class="row space-between">
         <span class="row-label">Hide tracks by AI keywords</span>
@@ -161,6 +306,7 @@
   }
   textarea:focus-visible { outline: var(--border-width-thin) solid var(--c-accent); outline-offset: var(--space-1); }
   textarea:disabled { opacity: var(--opacity-muted); }
+  .oauth-code { font-family: var(--font-mono); color: var(--c-text-primary); }
   .error { color: var(--c-error); font-size: var(--text-sm); margin: 0; }
   a { color: var(--c-accent-btn); }
 </style>

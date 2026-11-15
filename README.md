@@ -90,15 +90,23 @@ Mocked tests cover the state machine and HTTP/audio protocol. Real recommendatio
 
 Enable **YouTube Music** in **Settings → Services**. The sidebar then shows a YouTube Music section with recommendations, your playlists, liked songs, and search categories for songs, videos, albums, artists, and playlists. Tracks support MPD playback, queue actions, likes, track/artist radio and lyrics when available. Radio loads the recommendations returned for a seed into the queue; it does not continuously refill it.
 
-This integration uses the [unofficial ytmusicapi library](https://ytmusicapi.readthedocs.io/en/stable/) for account/library access and [yt-dlp](https://github.com/yt-dlp/yt-dlp) for audio. A Google API key or the Yandex OAuth token cannot connect a YouTube Music account.
+This integration uses the [unofficial ytmusicapi library](https://ytmusicapi.readthedocs.io/en/stable/) for account/library access and [yt-dlp](https://github.com/yt-dlp/yt-dlp) for audio. A standalone Google Cloud API key (`AIza…`) or the Yandex OAuth token cannot connect a YouTube Music account; use Google OAuth Device Flow (`Client ID` + `Client Secret`) or a browser session below.
 
 ### Connect your account
 
+**Quick Connect (Google OAuth — recommended):**
+
+1. Open the [Google Cloud Console](https://console.cloud.google.com/apis/credentials), create or select a project, and enable **YouTube Data API v3**.
+2. Configure the OAuth consent screen (add your Google account under *Test users* if External), then create an **OAuth client ID** of application type **TVs and Limited Input devices**.
+3. In **Settings → Services**, paste your **Client ID** and **Client Secret**, press **Connect with Google**, open `https://www.google.com/device`, and enter the displayed code. Wave UI polls automatically and stores the refreshable token on the device (`/var/local/www/youtube-music/oauth.json` and `oauth_client.json`, mode `0600`). Subsequent reconnections reuse the saved client credentials without re-entering them.
+
+**Browser session (optional fallback):**
+
 1. Sign in to `music.youtube.com` in a desktop browser.
 2. Follow the [browser authentication instructions](https://ytmusicapi.readthedocs.io/en/stable/setup/browser.html). Copy the request headers of an authenticated `/browse` POST, or generate `browser.json` with `ytmusicapi browser`.
-3. Paste those headers or the JSON file contents into **Browser session** and press **Connect**. Wave UI checks the signed-in account before saving the session.
+3. Paste those headers or the JSON file contents into **Browser session** and press **Connect session**. Use this fallback if age-restricted or cookie-gated tracks fail without browser cookies.
 
-Credentials are stored on the moOde device at `/var/local/www/youtube-music/browser.json`, outside the web root, with file mode `0600`. They are not saved in browser localStorage or included in diagnostics. **Disconnect** removes the saved session. When a session expires, reconnect using fresh browser headers.
+Credentials are stored on the moOde device under `/var/local/www/youtube-music/`, outside the web root, with file mode `0600`. They are never returned to the browser, saved in localStorage, or included in diagnostics. **Disconnect** removes the active session token while keeping saved OAuth client keys for one-click reconnection.
 
 ### Filter unwanted music
 

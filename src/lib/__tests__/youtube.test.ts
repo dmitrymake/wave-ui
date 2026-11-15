@@ -62,4 +62,49 @@ describe("YouTube Music API", () => {
     expect(result.cards).toHaveLength(1);
     expect(result.hiddenCount).toBe(2);
   });
+  it("validates Google OAuth device-flow start and poll payloads", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        verificationUrl: "https://www.google.com/device",
+        userCode: "ABCD-EFGH",
+        expiresIn: 1800,
+        interval: 5,
+      })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ status: "pending", interval: 10 })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        status: "authorized",
+        authorized: true,
+        authMethod: "oauth",
+        accountName: "Test User",
+        playbackReady: true,
+        hasOAuthClient: true,
+      })));
+    vi.stubGlobal("fetch", fetchMock);
+    const start = await YoutubeApi.startDeviceAuth(" client-id ", " client-secret ");
+    expect(start).toEqual({
+      verificationUrl: "https://www.google.com/device",
+      userCode: "ABCD-EFGH",
+      expiresIn: 1800,
+      interval: 5,
+    });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      clientId: "client-id",
+      clientSecret: "client-secret",
+    });
+    expect(await YoutubeApi.pollDeviceAuth()).toMatchObject({ status: "pending", interval: 10 });
+    expect(await YoutubeApi.pollDeviceAuth()).toMatchObject({
+      status: "authorized",
+      authMethod: "oauth",
+      accountName: "Test User",
+      hasOAuthClient: true,
+    });
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      verificationUrl: "http://insecure.example/device",
+      userCode: "ABCD",
+      expiresIn: 600,
+      interval: 5,
+    }))));
+    await expect(YoutubeApi.startDeviceAuth("id", "secret")).rejects.toThrow("Invalid Google device authorization response");
+  });
 });
