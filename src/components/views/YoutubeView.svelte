@@ -227,7 +227,7 @@
   <div class="view-container scrollable">
     <div class="not-connected content-padded">
       <h2>YouTube Music Not Connected</h2>
-      <p>Connect your browser session in Settings → Services.</p>
+      <p>Connect your Google account in Settings → Services.</p>
       <Button variant="primary" onclick={() => assignHash("/settings")}>Open Settings</Button>
     </div>
   </div>

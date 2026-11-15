@@ -46,8 +46,29 @@ export interface YoutubeSettings {
   blockedArtists: string[];
 }
 
+export type YoutubeAuthMethod = "oauth" | "browser";
+
 export interface YoutubeStatus {
   authorized: boolean;
+  authMethod?: YoutubeAuthMethod;
   accountName?: string;
   playbackReady: boolean;
+  hasOAuthClient?: boolean;
+}
+
+export interface YoutubeDeviceAuthStart {
+  verificationUrl: string;
+  userCode: string;
+  expiresIn: number;
+  interval: number;
+}
+
+export interface YoutubeDeviceAuthPoll {
+  status: "pending" | "authorized";
+  interval?: number;
+  authorized?: boolean;
+  authMethod?: YoutubeAuthMethod;
+  accountName?: string;
+  playbackReady?: boolean;
+  hasOAuthClient?: boolean;
 }

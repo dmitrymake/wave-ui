@@ -7,7 +7,7 @@ import { trimStreamCache } from "./sources/streamCache";
 import { PlayerActions } from "./playback/player";
 import { listTrackSources } from "./sources/trackSource";
 import { showToast } from "./store";
-import type { YoutubeStatus, YoutubeTrack } from "./types/youtube";
+import type { YoutubeStatus, YoutubeTrack, YoutubeDeviceAuthStart, YoutubeDeviceAuthPoll } from "./types/youtube";
 
 export function rememberYoutubeTracks(tracks: YoutubeTrack[]): void {
   youtubeMeta.update((cache) => trimStreamCache({ ...cache, ...Object.fromEntries(tracks.map((track) =>
@@ -46,9 +46,37 @@ export const YoutubeService = {
       return false;
     }
   },
-  async disconnect(): Promise<void> {
-    await YoutubeApi.request("disconnect", {}, "POST");
-    youtubeStatus.set({ authorized: false, playbackReady: false });
+  async startDeviceAuth(clientId: string, clientSecret: string): Promise<YoutubeDeviceAuthStart> {
+    return YoutubeApi.startDeviceAuth(clientId, clientSecret);
+  },
+  async pollDeviceAuth(): Promise<YoutubeDeviceAuthPoll> {
+    const result = await YoutubeApi.pollDeviceAuth();
+    if (result.status === "authorized") {
+      youtubeMeta.set({});
+      youtubeFavorites.set(new Set());
+      youtubeStatus.update((prev) => ({
+        authorized: true,
+        authMethod: result.authMethod ?? "oauth",
+        accountName: result.accountName,
+        playbackReady: result.playbackReady ?? prev.playbackReady,
+        hasOAuthClient: result.hasOAuthClient ?? true,
+      }));
+      youtubeSettingsVersion.update((n) => n + 1);
+      void this.syncFavorites();
+    }
+    return result;
+  },
+  async disconnect(clearClient = false): Promise<void> {
+    const res = await YoutubeApi.request<{ hasOAuthClient?: boolean }>(
+      "disconnect",
+      clearClient ? { clearClient: true } : {},
+      "POST",
+    );
+    youtubeStatus.update((prev) => ({
+      authorized: false,
+      playbackReady: prev.playbackReady,
+      hasOAuthClient: res.hasOAuthClient === true,
+    }));
     youtubeFavorites.set(new Set());
     youtubeMeta.set({});
   },

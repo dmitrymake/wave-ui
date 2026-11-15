@@ -208,6 +208,113 @@ class BridgeTests(unittest.TestCase):
         self.bridge.track(song(duration="0"))
         self.assertEqual(self.bridge.meta[ID]["time"], 245)
 
+    def test_oauth_device_flow_persists_private_refreshable_token_and_allows_audio(self):
+        oauth_creds = Mock()
+        oauth_creds.get_code.return_value = {
+            "device_code": "dev-123",
+            "user_code": "ABCD-EFGH",
+            "verification_url": "https://www.google.com/device",
+            "expires_in": 1800,
+            "interval": 5,
+        }
+        oauth_creds.token_from_code.side_effect = [
+            {"error": "authorization_pending"},
+            {"error": "slow_down"},
+            {
+                "access_token": "ya29.secret-access",
+                "refresh_token": "1//secret-refresh",
+                "expires_in": 3599,
+                "refresh_token_expires_in": 604799,
+                "scope": "https://www.googleapis.com/auth/youtube",
+                "token_type": "Bearer",
+            },
+        ]
+        oauth_client = Mock()
+        oauth_client.get_account_info.return_value = {"accountName": "OAuth User"}
+        bridge = youtube.MusicBridge(
+            self.temp.name,
+            client_factory=lambda headers: self.client,
+            oauth_client_factory=lambda path, creds: oauth_client,
+            oauth_credentials_factory=lambda cid, secret: oauth_creds,
+        )
+        started = bridge.dispatch(
+            "start_device_auth",
+            {"clientId": "client-1.apps.googleusercontent.com", "clientSecret": "GOCSPX-secret"},
+            "POST",
+        )
+        self.assertEqual(started["userCode"], "ABCD-EFGH")
+        self.assertEqual(started["verificationUrl"], "https://www.google.com/device")
+        self.assertEqual(bridge.dispatch("poll_device_auth", {}, "POST"), {"status": "pending", "interval": 5})
+        self.assertEqual(bridge.dispatch("poll_device_auth", {}, "POST"), {"status": "pending", "interval": 10})
+        done = bridge.dispatch("poll_device_auth", {}, "POST")
+        self.assertEqual(done["status"], "authorized")
+        self.assertEqual(done["authMethod"], "oauth")
+        self.assertEqual(done["accountName"], "OAuth User")
+        self.assertTrue(done["hasOAuthClient"])
+        for secret in ("ya29.secret-access", "1//secret-refresh", "GOCSPX-secret"):
+            self.assertNotIn(secret, json.dumps(done))
+            self.assertNotIn(secret, json.dumps(bridge.dispatch("status", {})))
+        self.assertFalse(bridge.auth_file.exists())
+        self.assertEqual(bridge.oauth_file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(bridge.oauth_client_file.stat().st_mode & 0o777, 0o600)
+
+        # Real YTMusic constructor accepts the stored oauth.json and binds _local_cache.
+        real_bridge = youtube.MusicBridge(self.temp.name)
+        real_yt = real_bridge.api()
+        self.assertEqual(real_yt._token._local_cache, real_bridge.oauth_file)
+
+        # OAuth session permits yt-dlp extraction without browser cookies.
+        bridge.runtime = ("node", "/usr/bin/node")
+        downloader = Mock()
+        downloader.cookiejar = Mock()
+        downloader.extract_info.return_value = {"url": "https://cdn.googlevideo.com/audio", "vcodec": "none", "http_headers": {}}
+        with patch.object(youtube, "YoutubeDL") as constructor:
+            constructor.return_value.__enter__.return_value = downloader
+            bridge.audio(ID)
+        downloader.cookiejar.set_cookie.assert_not_called()
+
+        # Disconnect drops active token while keeping saved client credentials for one-click reconnect.
+        disconnected = bridge.dispatch("disconnect", {}, "POST")
+        self.assertTrue(disconnected["hasOAuthClient"])
+        self.assertFalse(bridge.dispatch("status", {})["authorized"])
+        restarted = bridge.dispatch("start_device_auth", {}, "POST")
+        self.assertEqual(restarted["userCode"], "ABCD-EFGH")
+        with self.assertRaises(youtube.ApiError) as audio_err:
+            bridge.audio(ID)
+        self.assertEqual(audio_err.exception.status, 401)
+
+    def test_failed_oauth_preserves_working_browser_session_and_rejects_bad_inputs(self):
+        before = self.bridge.auth_file.read_text()
+        self.bridge.track(song())
+        for bad_id, bad_secret in (("", "secret"), ("id", ""), ("id with space", "secret"), ("id", "sec\nret")):
+            with self.assertRaises(youtube.ApiError):
+                youtube.parse_oauth_client(bad_id, bad_secret)
+        with self.assertRaises(youtube.ApiError):
+            youtube.valid_verification_url("https://evil.example/device")
+
+        oauth_creds = Mock()
+        oauth_creds.get_code.return_value = {
+            "device_code": "dev-bad",
+            "user_code": "ZZZZ-YYYY",
+            "verification_url": "https://www.google.com/device",
+        }
+        oauth_creds.token_from_code.return_value = {
+            "access_token": "tok",
+            "refresh_token": "ref",
+            "expires_in": 3600,
+        }
+        failing_client = Mock()
+        failing_client.get_account_info.side_effect = KeyError("no channel")
+        self.bridge.oauth_credentials_factory = lambda cid, secret: oauth_creds
+        self.bridge.oauth_client_factory = lambda path, creds: failing_client
+        self.bridge.dispatch("start_device_auth", {"clientId": "cid", "clientSecret": "csecret"}, "POST")
+        with self.assertRaises(youtube.ApiError) as err:
+            self.bridge.dispatch("poll_device_auth", {}, "POST")
+        self.assertEqual(err.exception.status, 401)
+        self.assertEqual(self.bridge.auth_file.read_text(), before)
+        self.assertFalse(self.bridge.oauth_file.exists())
+        self.assertIn(ID, self.bridge.meta)
+
 
 class AudioRelayTests(unittest.TestCase):
     def handler(self, method="GET", range_value=None):

@@ -5,7 +5,7 @@ import { isRecord } from "./validate";
 import { isYoutubeVideoId, youtubeStreamUrl } from "./sources/youtubeUri";
 import type {
   YoutubeTrack, YoutubeCard, YoutubeResults, YoutubeDetails, YoutubeSection,
-  YoutubeSearchFilter, YoutubeSettings, YoutubeStatus,
+  YoutubeSearchFilter, YoutubeSettings, YoutubeStatus, YoutubeDeviceAuthStart, YoutubeDeviceAuthPoll,
 } from "./types/youtube";
 
 // Same-origin PHP on both HTTP and HTTPS; Vite proxies this path in development.
@@ -116,11 +116,54 @@ export const YoutubeApi = {
   },
 
   async status(): Promise<YoutubeStatus> {
-    const value = await this.request<YoutubeStatus>("status", {}, "GET", 30000);
+    const value = await this.request<Record<string, unknown>>("status", {}, "GET", 30000);
     if (typeof value.authorized !== "boolean" || typeof value.playbackReady !== "boolean") {
       throw new YoutubeApiError(502, "Invalid YouTube Music connection status");
     }
-    return value;
+    return {
+      authorized: value.authorized,
+      authMethod: value.authMethod === "oauth" || value.authMethod === "browser" ? value.authMethod : undefined,
+      accountName: optionalString(value.accountName),
+      playbackReady: value.playbackReady,
+      hasOAuthClient: typeof value.hasOAuthClient === "boolean" ? value.hasOAuthClient : undefined,
+    };
+  },
+  async startDeviceAuth(clientId: string, clientSecret: string): Promise<YoutubeDeviceAuthStart> {
+    const value = await this.request<Record<string, unknown>>(
+      "start_device_auth",
+      { clientId: clientId.trim(), clientSecret: clientSecret.trim() },
+      "POST",
+      30000,
+    );
+    if (
+      typeof value.verificationUrl !== "string" || !value.verificationUrl.startsWith("https://")
+      || typeof value.userCode !== "string" || !value.userCode
+      || typeof value.expiresIn !== "number" || !Number.isFinite(value.expiresIn)
+      || typeof value.interval !== "number" || !Number.isFinite(value.interval)
+    ) {
+      throw new YoutubeApiError(502, "Invalid Google device authorization response");
+    }
+    return {
+      verificationUrl: value.verificationUrl,
+      userCode: value.userCode,
+      expiresIn: value.expiresIn,
+      interval: value.interval,
+    };
+  },
+  async pollDeviceAuth(): Promise<YoutubeDeviceAuthPoll> {
+    const value = await this.request<Record<string, unknown>>("poll_device_auth", {}, "POST", 30000);
+    if (value.status !== "pending" && value.status !== "authorized") {
+      throw new YoutubeApiError(502, "Invalid Google authorization poll response");
+    }
+    return {
+      status: value.status,
+      interval: typeof value.interval === "number" && Number.isFinite(value.interval) ? value.interval : undefined,
+      authorized: typeof value.authorized === "boolean" ? value.authorized : undefined,
+      authMethod: value.authMethod === "oauth" || value.authMethod === "browser" ? value.authMethod : undefined,
+      accountName: optionalString(value.accountName),
+      playbackReady: typeof value.playbackReady === "boolean" ? value.playbackReady : undefined,
+      hasOAuthClient: typeof value.hasOAuthClient === "boolean" ? value.hasOAuthClient : undefined,
+    };
   },
   async search(query: string, filter: YoutubeSearchFilter = "songs"): Promise<YoutubeResults> {
     return results(await this.request("search", { query, filter }));

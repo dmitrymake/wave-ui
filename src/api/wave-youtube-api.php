@@ -35,7 +35,7 @@ if (!in_array($method, ['GET', 'POST'], true)) failYoutubeRequest(405, 'Use GET 
 $action = $_GET['action'] ?? '';
 $readActions = ['status', 'get_settings', 'search', 'get_home', 'get_playlists', 'get_playlist',
                 'get_album', 'get_artist', 'get_radio', 'get_lyrics', 'get_meta', 'get_favorites_ids'];
-$postActions = ['save_auth', 'disconnect', 'save_settings', 'rate_song', 'batch_get_meta', 'prepare_track'];
+$postActions = ['save_auth', 'start_device_auth', 'poll_device_auth', 'disconnect', 'save_settings', 'rate_song', 'batch_get_meta', 'prepare_track'];
 if (!is_string($action) || !in_array($action, array_merge($readActions, $postActions), true)) {
     failYoutubeRequest(400, 'Unknown YouTube Music action');
 }
