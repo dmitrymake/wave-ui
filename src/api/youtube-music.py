@@ -35,6 +35,7 @@ from youtube_solver import warm_player_cache
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 BROWSE_ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 GOOGLE_YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube"
+YOUTUBE_DATA_API = "https://www.googleapis.com/youtube/v3"
 OAUTH_TOKEN_KEYS = tuple(Token.members())
 DEFAULT_SETTINGS = {
     "hideAiKeywords": False,
@@ -234,6 +235,38 @@ def duration(item):
         return 0
 
 
+def parse_iso_duration(value):
+    match = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", str(value or ""))
+    if not match:
+        return 0
+    hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def data_api_thumbnails(snippet):
+    thumbs = snippet.get("thumbnails") if isinstance(snippet, dict) else None
+    return list(thumbs.values()) if isinstance(thumbs, dict) else []
+
+
+def data_api_video_item(video, liked=False):
+    if not isinstance(video, dict):
+        return {}
+    video_id = video.get("id")
+    snippet = video.get("snippet") or {}
+    details = video.get("contentDetails") or {}
+    artist_raw = str(snippet.get("videoOwnerChannelTitle") or snippet.get("channelTitle") or "")
+    artist_name = re.sub(r"\s*-\s*Topic$", "", artist_raw, flags=re.IGNORECASE).strip()
+    artist_id = snippet.get("videoOwnerChannelId") or snippet.get("channelId")
+    return {
+        "videoId": video_id,
+        "title": snippet.get("title") or "Untitled",
+        "artists": [{"name": artist_name, "id": artist_id}] if artist_name else [],
+        "duration_seconds": parse_iso_duration(details.get("duration")),
+        "thumbnails": data_api_thumbnails(snippet),
+        "likeStatus": "LIKE" if liked else "INDIFFERENT",
+    }
+
+
 def is_filtered(item, settings):
     people = artists(item)
     names = {str(value.get("name") or "").casefold() for value in people}
@@ -270,7 +303,8 @@ def runtime_info():
 
 
 class MusicBridge:
-    def __init__(self, storage, port=8766, client_factory=None, oauth_client_factory=None, oauth_credentials_factory=None):
+    def __init__(self, storage, port=8766, client_factory=None, oauth_client_factory=None,
+                 oauth_credentials_factory=None, public_client_factory=None):
         self.storage = Path(storage)
         self.auth_file = self.storage / "browser.json"
         self.oauth_file = self.storage / "oauth.json"
@@ -283,7 +317,11 @@ class MusicBridge:
         self.client_factory = client_factory or self.make_client
         self.oauth_client_factory = oauth_client_factory or self.make_oauth_client
         self.oauth_credentials_factory = oauth_credentials_factory or self.make_oauth_credentials
+        self.public_client_factory = public_client_factory or self.make_public_client
         self.client = None
+        self.public_client = None
+        self.http_session = requests.Session()
+        self.oauth_account_name = None
         self.headers = None
         self.pending_oauth = None
         self.meta = OrderedDict()
@@ -307,6 +345,12 @@ class MusicBridge:
         return YTMusic(auth=headers, requests_session=session)
 
     @staticmethod
+    def make_public_client():
+        session = requests.Session()
+        session.request = partial(session.request, timeout=(5, 20))
+        return YTMusic(requests_session=session)
+
+    @staticmethod
     def make_oauth_credentials(client_id, client_secret):
         session = requests.Session()
         session.request = partial(session.request, timeout=(5, 20))
@@ -322,6 +366,209 @@ class MusicBridge:
             session=session,
         )
         return YTMusic(auth=str(oauth_file), oauth_credentials=oauth_credentials, requests_session=session)
+
+    def public_api(self):
+        if self.public_client is None:
+            self.public_client = self.public_client_factory()
+        return self.public_client
+
+    def data_api_request(self, endpoint, params=None, method="GET", token_source=None):
+        client = token_source or self.api()
+        token_obj = getattr(client, "_token", None)
+        if token_obj is None:
+            raise ApiError(401, "Connect YouTube Music in Settings")
+        try:
+            bearer = token_obj.as_auth()
+        except (BadOAuthClient, UnauthorizedOAuthClient):
+            self.client = None
+            self.oauth_account_name = None
+            raise ApiError(401, "YouTube Music session expired; reconnect in Settings") from None
+        response = self.http_session.request(
+            method,
+            f"{YOUTUBE_DATA_API}/{endpoint}",
+            params=params,
+            headers={"Authorization": bearer, "Accept": "application/json"},
+            timeout=(5, 20),
+        )
+        if response.status_code == 204 or not response.content:
+            return {}
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        if response.status_code == 401:
+            self.client = None
+            self.oauth_account_name = None
+            raise ApiError(401, "YouTube Music session expired; reconnect in Settings")
+        if response.status_code == 403:
+            err_text = json.dumps(payload)
+            if "accessNotConfigured" in err_text or "has not been used in project" in err_text:
+                raise ApiError(400, "Enable YouTube Data API v3 in Google Cloud Console")
+            if "quotaExceeded" in err_text or "rateLimitExceeded" in err_text:
+                raise ApiError(429, "YouTube Data API quota exceeded; try again later")
+            raise ApiError(403, "YouTube Data API denied access to this resource")
+        if response.status_code == 404 and "channelNotFound" in json.dumps(payload):
+            return {"items": []}
+        if response.status_code >= 400:
+            raise ApiError(502, "YouTube Data API request failed; try again")
+        return payload if isinstance(payload, dict) else {}
+
+    def verify_oauth_account(self, candidate):
+        try:
+            account = candidate.get_account_info()
+            name = account.get("accountName") if isinstance(account, dict) else None
+            if name:
+                return str(name)
+        except (KeyError, YTMusicUserError, BadOAuthClient, UnauthorizedOAuthClient):
+            raise ApiError(401, "Google account is not signed in to YouTube Music") from None
+        except YTMusicServerError:
+            pass
+        # Custom Google Cloud TV OAuth clients are rejected by InnerTube's WEB_REMIX
+        # account_menu endpoint (HTTP 400); verify via official YouTube Data API v3.
+        data = self.data_api_request("channels", {"part": "snippet", "mine": "true"}, token_source=candidate)
+        items = data.get("items") or []
+        title = items[0].get("snippet", {}).get("title") if items and isinstance(items[0], dict) else None
+        return str(title).strip() if title and str(title).strip() else "Google Account"
+
+    def oauth_liked_videos(self, max_items=200, with_details=False):
+        part = "snippet,contentDetails" if with_details else "id"
+        items, page_token = [], None
+        while len(items) < max_items:
+            batch_size = min(50, max_items - len(items))
+            query = {"part": part, "myRating": "like", "maxResults": batch_size}
+            if page_token:
+                query["pageToken"] = page_token
+            data = self.data_api_request("videos", query)
+            batch = data.get("items") or []
+            items.extend(batch)
+            page_token = data.get("nextPageToken")
+            if not page_token or not batch:
+                break
+        return items, bool(page_token), (data.get("pageInfo") or {}).get("totalResults")
+
+    def oauth_playlists(self):
+        cards_raw, page_token = [], None
+        for _ in range(2):
+            query = {"part": "snippet,contentDetails", "mine": "true", "maxResults": 50}
+            if page_token:
+                query["pageToken"] = page_token
+            data = self.data_api_request("playlists", query)
+            for row in data.get("items") or []:
+                snippet = row.get("snippet") or {}
+                details = row.get("contentDetails") or {}
+                cards_raw.append({
+                    "playlistId": row.get("id"),
+                    "title": snippet.get("title") or "Playlist",
+                    "thumbnails": data_api_thumbnails(snippet),
+                    "count": details.get("itemCount"),
+                    "artists": [{"name": snippet.get("channelTitle") or ""}],
+                })
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+        liked_items, _, liked_total = self.oauth_liked_videos(max_items=1, with_details=True)
+        liked_thumb = data_api_thumbnails((liked_items[0].get("snippet") or {})) if liked_items else []
+        cards_raw.insert(0, {
+            "playlistId": "LM",
+            "title": "Liked Music",
+            "thumbnails": liked_thumb,
+            "count": liked_total if isinstance(liked_total, int) else None,
+            "artists": [{"name": "Your Likes"}],
+        })
+        cards = [self.card(item, "playlist") for item in cards_raw if not is_filtered(item, self.settings)]
+        return {"cards": [card for card in cards if card]}
+
+    def oauth_playlist_details(self, playlist_id, offset, end):
+        if playlist_id == "LM":
+            videos, has_more_pages, total = self.oauth_liked_videos(max_items=end + 1, with_details=True)
+            raw = [data_api_video_item(v, liked=True) for v in videos]
+            tracks, hidden = self.tracks(raw[offset:end])
+            thumb = image_url(raw[0]) if raw else None
+            return {
+                "title": "Liked Music",
+                "image": thumb,
+                "tracks": tracks,
+                "cards": [],
+                "hiddenCount": hidden,
+                "nextOffset": end,
+                "hasMore": len(raw) > end or has_more_pages,
+                "trackCount": total if isinstance(total, int) else len(raw),
+            }
+        meta_data = self.data_api_request("playlists", {"part": "snippet,contentDetails", "id": playlist_id})
+        meta_items = meta_data.get("items") or []
+        if not meta_items:
+            data = self.public_api().get_playlist(playlist_id, limit=end + 1)
+            raw = data.get("tracks") or []
+            tracks, hidden = self.tracks(raw[offset:end])
+            return {"title": data.get("title") or "Playlist", "image": image_url(data),
+                    "tracks": tracks, "cards": [], "hiddenCount": hidden,
+                    "nextOffset": end, "hasMore": len(raw) > end, "trackCount": data.get("trackCount")}
+        pl_info = meta_items[0]
+        pl_snippet = pl_info.get("snippet") or {}
+        pl_details = pl_info.get("contentDetails") or {}
+        entries, page_token = [], None
+        while len(entries) < end + 1:
+            query = {"part": "snippet,contentDetails", "playlistId": playlist_id, "maxResults": 50}
+            if page_token:
+                query["pageToken"] = page_token
+            page = self.data_api_request("playlistItems", query)
+            batch = page.get("items") or []
+            entries.extend(batch)
+            page_token = page.get("nextPageToken")
+            if not page_token or not batch:
+                break
+        window = entries[offset:end]
+        video_ids = [
+            vid for row in window
+            if VIDEO_ID.fullmatch(str(vid := (row.get("contentDetails") or {}).get("videoId") or ""))
+        ]
+        video_map = {}
+        for idx in range(0, len(video_ids), 50):
+            chunk_ids = ",".join(dict.fromkeys(video_ids[idx:idx + 50]))
+            if chunk_ids:
+                vdata = self.data_api_request("videos", {"part": "snippet,contentDetails", "id": chunk_ids})
+                for v in vdata.get("items") or []:
+                    if v.get("id"):
+                        video_map[v["id"]] = v
+        raw = [data_api_video_item(video_map[vid]) for vid in video_ids if vid in video_map]
+        tracks, hidden = self.tracks(raw)
+        return {
+            "title": pl_snippet.get("title") or "Playlist",
+            "image": image_url({"thumbnails": data_api_thumbnails(pl_snippet)}),
+            "tracks": tracks,
+            "cards": [],
+            "hiddenCount": hidden,
+            "nextOffset": end,
+            "hasMore": len(entries) > end or bool(page_token),
+            "trackCount": pl_details.get("itemCount"),
+        }
+
+    def oauth_home(self):
+        sections = []
+        liked_videos, _, _ = self.oauth_liked_videos(max_items=16, with_details=True)
+        if liked_videos:
+            liked_raw = [data_api_video_item(v, liked=True) for v in liked_videos]
+            liked_tracks, liked_hidden = self.tracks(liked_raw)
+            if liked_tracks:
+                sections.append({"title": "Liked Music", "tracks": liked_tracks, "cards": [], "hiddenCount": liked_hidden})
+                seed_id = liked_tracks[0]["id"]
+                try:
+                    mix = self.public_api().get_watch_playlist(videoId=seed_id, limit=20, radio=True)
+                    mix_tracks, mix_hidden = self.tracks(mix.get("tracks") or [])
+                    if mix_tracks:
+                        sections.append({"title": "Your Mix", "tracks": mix_tracks, "cards": [], "hiddenCount": mix_hidden})
+                except Exception:
+                    pass
+        try:
+            for row in self.public_api().get_home(limit=6):
+                items = row.get("contents") or []
+                tracks, hidden = self.tracks(items)
+                cards = [self.card(item) for item in items if not item.get("videoId") and not is_filtered(item, self.settings)]
+                sections.append({"title": row.get("title") or "Recommendations", "tracks": tracks,
+                                 "cards": [card for card in cards if card], "hiddenCount": hidden})
+        except Exception:
+            pass
+        return {"sections": sections}
 
     def saved_oauth_client(self):
         saved = read_json(self.oauth_client_file, None)
@@ -419,7 +666,20 @@ class MusicBridge:
             cached = self.meta.get(video_id)
             if cached and cached.get("time"):
                 return dict(cached)
-        song = self.api().get_song(video_id).get("videoDetails") or {}
+        try:
+            song = self.api().get_song(video_id).get("videoDetails") or {}
+        except YTMusicServerError:
+            if not self.has_oauth_session():
+                raise
+            song = self.public_api().get_song(video_id).get("videoDetails") or {}
+        if not song and self.has_oauth_session():
+            vdata = self.data_api_request("videos", {"part": "snippet,contentDetails", "id": video_id})
+            items = vdata.get("items") or []
+            if items:
+                raw_item = data_api_video_item(items[0])
+                track = self.track(raw_item)
+                if track:
+                    return track
         if cached and song.get("lengthSeconds"):
             with self.metadata_lock:
                 updated = {**cached, "time": duration(song)}
@@ -520,18 +780,14 @@ class MusicBridge:
             with os.fdopen(fd, "w") as out:
                 json.dump(token, out, ensure_ascii=False)
             candidate = self.oauth_client_factory(temp_path, creds)
-            try:
-                account = candidate.get_account_info()
-            except (KeyError, YTMusicUserError, BadOAuthClient, UnauthorizedOAuthClient):
-                raise ApiError(401, "Google account is not signed in to YouTube Music") from None
+            account_name = self.verify_oauth_account(candidate)
         finally:
             temp_path.unlink(missing_ok=True)
-        if not account.get("accountName"):
-            raise ApiError(401, "Google account is not signed in to YouTube Music")
         atomic_json(self.oauth_client_file, creds)
         atomic_json(self.oauth_file, token)
         self.auth_file.unlink(missing_ok=True)
         self.headers = None
+        self.oauth_account_name = account_name
         # Bind RefreshingToken._local_cache to the permanent oauth.json path so
         # automatic hourly refreshes persist back to disk.
         self.client = self.oauth_client_factory(self.oauth_file, creds)
@@ -542,7 +798,7 @@ class MusicBridge:
             "status": "authorized",
             "authorized": True,
             "authMethod": "oauth",
-            "accountName": account["accountName"],
+            "accountName": account_name,
             "playbackReady": self.runtime is not None,
             "hasOAuthClient": True,
         }
@@ -588,6 +844,7 @@ class MusicBridge:
             if params.get("clearClient") is True:
                 self.oauth_client_file.unlink(missing_ok=True)
             self.pending_oauth = None
+            self.oauth_account_name = None
             self.client = self.headers = None
             self.meta.clear()
             with self.audio_lock:
@@ -609,6 +866,7 @@ class MusicBridge:
             atomic_json(self.auth_file, headers)
             self.oauth_file.unlink(missing_ok=True)
             self.pending_oauth = None
+            self.oauth_account_name = None
             self.headers, self.client = headers, client
             self.meta.clear()
             with self.audio_lock:
@@ -620,6 +878,12 @@ class MusicBridge:
             has_client = self.saved_oauth_client() is not None
             if not method:
                 return {"authorized": False, "playbackReady": self.runtime is not None, "hasOAuthClient": has_client}
+            if method == "oauth":
+                client = self.api()
+                if not self.oauth_account_name:
+                    self.oauth_account_name = self.verify_oauth_account(client)
+                return {"authorized": True, "authMethod": "oauth", "accountName": self.oauth_account_name,
+                        "playbackReady": self.runtime is not None, "hasOAuthClient": has_client}
             try:
                 account = self.api().get_account_info()
             except KeyError:
@@ -645,6 +909,7 @@ class MusicBridge:
                     result[video_id] = None
             return result
         api = self.api()
+        is_oauth = self.auth_method() == "oauth"
         if action == "search":
             query = params.get("query", "")
             if not isinstance(query, str) or len(query) > 300:
@@ -652,13 +917,27 @@ class MusicBridge:
             filter_type = params.get("filter", "songs")
             if filter_type not in {"songs", "albums", "artists", "playlists", "videos"}:
                 raise ApiError(400, "Invalid search filter")
-            items = api.search(query, filter=filter_type, limit=40) if query.strip() else []
+            if not query.strip():
+                items = []
+            else:
+                try:
+                    items = api.search(query, filter=filter_type, limit=40)
+                except YTMusicServerError:
+                    if not is_oauth:
+                        raise
+                    items = self.public_api().search(query, filter=filter_type, limit=40)
             tracks, hidden = self.tracks(items)
             cards = [self.card(item) for item in items if not item.get("videoId") and not is_filtered(item, self.settings)]
             return {"tracks": tracks, "cards": [card for card in cards if card], "hiddenCount": hidden}
         if action == "get_home":
+            try:
+                rows = api.get_home(limit=6)
+            except YTMusicServerError:
+                if not is_oauth:
+                    raise
+                return self.oauth_home()
             sections = []
-            for row in api.get_home(limit=6):
+            for row in rows:
                 items = row.get("contents") or []
                 tracks, hidden = self.tracks(items)
                 cards = [self.card(item) for item in items if not item.get("videoId") and not is_filtered(item, self.settings)]
@@ -666,11 +945,22 @@ class MusicBridge:
                                  "cards": [card for card in cards if card], "hiddenCount": hidden})
             return {"sections": sections}
         if action == "get_playlists":
-            items = api.get_library_playlists(limit=100)
+            try:
+                items = api.get_library_playlists(limit=100)
+            except YTMusicServerError:
+                if not is_oauth:
+                    raise
+                return self.oauth_playlists()
             cards = [self.card(item, "playlist") for item in items if not is_filtered(item, self.settings)]
             return {"cards": [card for card in cards if card]}
         if action == "get_favorites_ids":
-            items = api.get_liked_songs(limit=None).get("tracks") or []
+            try:
+                items = api.get_liked_songs(limit=None).get("tracks") or []
+            except YTMusicServerError:
+                if not is_oauth:
+                    raise
+                liked, _, _ = self.oauth_liked_videos(max_items=200, with_details=False)
+                return {"ids": [row["id"] for row in liked if VIDEO_ID.fullmatch(str(row.get("id") or ""))]}
             return {"ids": [item["videoId"] for item in items if VIDEO_ID.fullmatch(item.get("videoId") or "")]}
         if action == "get_playlist":
             playlist_id = valid_id(params.get("id"))
@@ -681,14 +971,25 @@ class MusicBridge:
             if not 0 <= offset <= 10000:
                 raise ApiError(400, "Playlist offset is out of range")
             end = offset + 50
-            data = api.get_playlist(playlist_id, limit=end + 1)
+            try:
+                data = api.get_playlist(playlist_id, limit=end + 1)
+            except YTMusicServerError:
+                if not is_oauth:
+                    raise
+                return self.oauth_playlist_details(playlist_id, offset, end)
             raw = data.get("tracks") or []
             tracks, hidden = self.tracks(raw[offset:end])
             return {"title": data.get("title") or "Playlist", "image": image_url(data),
                     "tracks": tracks, "cards": [], "hiddenCount": hidden,
                     "nextOffset": end, "hasMore": len(raw) > end, "trackCount": data.get("trackCount")}
         if action == "get_album":
-            data = api.get_album(valid_id(params.get("id")))
+            album_id = valid_id(params.get("id"))
+            try:
+                data = api.get_album(album_id)
+            except YTMusicServerError:
+                if not is_oauth:
+                    raise
+                data = self.public_api().get_album(album_id)
             # Album rows often omit the album/artist fields that their header supplies.
             raw = [{**item, "album": {"name": data.get("title"), "id": params["id"]},
                     "artists": item.get("artists") or data.get("artists") or []} for item in data.get("tracks") or []]
@@ -696,7 +997,13 @@ class MusicBridge:
             return {"title": data.get("title") or "Album", "image": image_url(data),
                     "tracks": tracks, "cards": [], "hiddenCount": hidden}
         if action == "get_artist":
-            data = api.get_artist(valid_id(params.get("id")))
+            artist_id = valid_id(params.get("id"))
+            try:
+                data = api.get_artist(artist_id)
+            except YTMusicServerError:
+                if not is_oauth:
+                    raise
+                data = self.public_api().get_artist(artist_id)
             owner = {"name": data.get("name") or "", "id": params["id"]}
             raw = [{**item, "artists": [*artists(item), owner] if not any(person.get("id") == owner["id"] for person in artists(item))
                     else artists(item)} for item in (data.get("songs") or {}).get("results") or []]
@@ -706,18 +1013,34 @@ class MusicBridge:
             return {"title": data.get("name") or "Artist", "image": image_url(data), "tracks": tracks,
                     "cards": [card for card in cards if card], "hiddenCount": hidden}
         if action in {"get_radio", "get_lyrics"}:
-            data = api.get_watch_playlist(videoId=valid_id(params.get("id"), video=True), limit=50, radio=action == "get_radio")
+            video_id = valid_id(params.get("id"), video=True)
+            is_radio = action == "get_radio"
+            source_api = api
+            try:
+                data = api.get_watch_playlist(videoId=video_id, limit=50, radio=is_radio)
+            except YTMusicServerError:
+                if not is_oauth:
+                    raise
+                source_api = self.public_api()
+                data = source_api.get_watch_playlist(videoId=video_id, limit=50, radio=is_radio)
             if action == "get_lyrics":
-                return (api.get_lyrics(data["lyrics"]) if data.get("lyrics") else None) or {"lyrics": None, "source": None}
+                return (source_api.get_lyrics(data["lyrics"]) if data.get("lyrics") else None) or {"lyrics": None, "source": None}
             tracks, hidden = self.tracks(data.get("tracks") or [])
             return {"title": "Track radio", "tracks": tracks, "cards": [], "hiddenCount": hidden}
         if action == "rate_song":
             rating = params.get("rating")
             if rating not in {"LIKE", "INDIFFERENT", "DISLIKE"}:
                 raise ApiError(400, "Invalid song rating")
-            api.rate_song(valid_id(params.get("id"), video=True), LikeStatus(rating))
-            if params["id"] in self.meta:
-                self.meta[params["id"]]["liked"] = rating == "LIKE"
+            video_id = valid_id(params.get("id"), video=True)
+            try:
+                api.rate_song(video_id, LikeStatus(rating))
+            except YTMusicServerError:
+                if not is_oauth:
+                    raise
+                mapped = {"LIKE": "like", "DISLIKE": "dislike", "INDIFFERENT": "none"}[rating]
+                self.data_api_request("videos/rate", {"id": video_id, "rating": mapped}, method="POST")
+            if video_id in self.meta:
+                self.meta[video_id]["liked"] = rating == "LIKE"
             return {"status": "ok"}
         raise ApiError(400, "Unknown YouTube Music action")
 

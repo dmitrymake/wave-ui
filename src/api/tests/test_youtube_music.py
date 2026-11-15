@@ -315,6 +315,116 @@ class BridgeTests(unittest.TestCase):
         self.assertFalse(self.bridge.oauth_file.exists())
         self.assertIn(ID, self.bridge.meta)
 
+    def test_oauth_falls_back_to_youtube_data_api_and_public_catalog_when_innertube_rejects_bearer(self):
+        err_400 = youtube.YTMusicServerError("Server returned HTTP 400: Bad Request.\nRequest contains an invalid argument.")
+        oauth_creds = Mock()
+        oauth_creds.get_code.return_value = {
+            "device_code": "dev-400",
+            "user_code": "TV40-0001",
+            "verification_url": "https://www.google.com/device",
+        }
+        oauth_creds.token_from_code.return_value = {
+            "access_token": "ya29.tv-token",
+            "refresh_token": "1//tv-refresh",
+            "expires_in": 3600,
+        }
+        oauth_client = Mock()
+        oauth_client._token.as_auth.return_value = "Bearer ya29.tv-token"
+        for method in ("get_account_info", "search", "get_home", "get_library_playlists",
+                       "get_liked_songs", "get_playlist", "get_album", "get_artist",
+                       "get_watch_playlist", "rate_song", "get_song"):
+            getattr(oauth_client, method).side_effect = err_400
+
+        public_client = Mock()
+        public_client.search.return_value = [song(ID, title="Public Search Track")]
+        public_client.get_home.return_value = [{"title": "Top picks", "contents": [song(ID2, title="Home Track")]}]
+        public_client.get_watch_playlist.return_value = {"tracks": [song(ID2, title="Mix Track")]}
+
+        bridge = youtube.MusicBridge(
+            self.temp.name,
+            oauth_credentials_factory=lambda cid, secret: oauth_creds,
+            oauth_client_factory=lambda path, creds: oauth_client,
+            public_client_factory=lambda: public_client,
+        )
+
+        def fake_http(method, url, params=None, headers=None, timeout=None):
+            self.assertEqual(headers["Authorization"], "Bearer ya29.tv-token")
+            resp = Mock()
+            if url.endswith("/videos/rate"):
+                resp.status_code = 204
+                resp.content = b""
+                return resp
+            resp.status_code = 200
+            resp.content = b"{}"
+            if url.endswith("/channels"):
+                resp.json.return_value = {"items": [{"snippet": {"title": "Dmitry"}}]}
+            elif url.endswith("/playlists") and (params or {}).get("mine") == "true":
+                resp.json.return_value = {
+                    "items": [{
+                        "id": "PL_MY_LIST",
+                        "snippet": {"title": "My Collection", "channelTitle": "Dmitry",
+                                    "thumbnails": {"high": {"url": "https://i.ytimg.com/pl.jpg", "width": 480}}},
+                        "contentDetails": {"itemCount": 1},
+                    }]
+                }
+            elif url.endswith("/playlists") and (params or {}).get("id") == "PL_MY_LIST":
+                resp.json.return_value = {
+                    "items": [{"id": "PL_MY_LIST", "snippet": {"title": "My Collection"}, "contentDetails": {"itemCount": 1}}]
+                }
+            elif url.endswith("/playlistItems"):
+                resp.json.return_value = {"items": [{"contentDetails": {"videoId": ID}}]}
+            elif url.endswith("/videos") and (params or {}).get("myRating") == "like":
+                resp.json.return_value = {
+                    "items": [{
+                        "id": ID,
+                        "snippet": {"title": "Harder Better", "videoOwnerChannelTitle": "Daft Punk - Topic",
+                                    "thumbnails": {"high": {"url": "https://i.ytimg.com/v.jpg", "width": 480}}},
+                        "contentDetails": {"duration": "PT3M45S"},
+                    }],
+                    "pageInfo": {"totalResults": 1},
+                }
+            elif url.endswith("/videos") and (params or {}).get("id") == ID:
+                resp.json.return_value = {
+                    "items": [{
+                        "id": ID,
+                        "snippet": {"title": "Harder Better", "videoOwnerChannelTitle": "Daft Punk - Topic"},
+                        "contentDetails": {"duration": "PT3M45S"},
+                    }]
+                }
+            else:
+                resp.json.return_value = {}
+            return resp
+
+        bridge.http_session.request = Mock(side_effect=fake_http)
+        bridge.dispatch("start_device_auth", {"clientId": "cid", "clientSecret": "csecret"}, "POST")
+        done = bridge.dispatch("poll_device_auth", {}, "POST")
+        self.assertEqual(done["status"], "authorized")
+        self.assertEqual(done["accountName"], "Dmitry")
+
+        playlists = bridge.dispatch("get_playlists", {})["cards"]
+        self.assertEqual([c["id"] for c in playlists], ["LM", "PL_MY_LIST"])
+
+        favs = bridge.dispatch("get_favorites_ids", {})["ids"]
+        self.assertEqual(favs, [ID])
+
+        liked_pl = bridge.dispatch("get_playlist", {"id": "LM"})
+        self.assertEqual(liked_pl["tracks"][0]["artist"], "Daft Punk")
+        self.assertEqual(liked_pl["tracks"][0]["time"], 225)
+        self.assertTrue(liked_pl["tracks"][0]["liked"])
+
+        custom_pl = bridge.dispatch("get_playlist", {"id": "PL_MY_LIST"})
+        self.assertEqual(custom_pl["title"], "My Collection")
+        self.assertEqual(custom_pl["tracks"][0]["id"], ID)
+
+        home = bridge.dispatch("get_home", {})["sections"]
+        self.assertEqual([s["title"] for s in home], ["Liked Music", "Your Mix", "Top picks"])
+
+        searched = bridge.dispatch("search", {"query": "Daft Punk"})["tracks"]
+        self.assertEqual(searched[0]["title"], "Public Search Track")
+
+        rated = bridge.dispatch("rate_song", {"id": ID, "rating": "LIKE"}, "POST")
+        self.assertEqual(rated["status"], "ok")
+
 
 class AudioRelayTests(unittest.TestCase):
     def handler(self, method="GET", range_value=None):
