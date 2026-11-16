@@ -5,6 +5,7 @@
 
 import argparse
 from collections import OrderedDict
+import fcntl
 from functools import partial
 from http.cookiejar import Cookie
 from http.cookies import CookieError, SimpleCookie
@@ -15,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import tempfile
 from threading import RLock, Semaphore, Thread
 import time
@@ -31,6 +33,8 @@ from ytmusicapi.auth.oauth.token import Token
 from ytmusicapi.exceptions import YTMusicServerError, YTMusicUserError
 from ytmusicapi.models.content.enums import LikeStatus
 
+from youtube_audio import YoutubeAudioCache
+from youtube_player import YoutubeWavePlayer
 from youtube_solver import warm_player_cache
 
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -44,7 +48,10 @@ DEFAULT_SETTINGS = {
                    "нейросет", "ии музыка", "ии-музыка"],
     "blockedArtists": [],
 }
-MUTATIONS = {"save_auth", "start_device_auth", "poll_device_auth", "disconnect", "save_settings", "rate_song", "prepare_track"}
+MUTATIONS = {
+    "save_auth", "start_device_auth", "poll_device_auth", "disconnect", "save_settings",
+    "rate_song", "prepare_track", "play_playlist", "add_tracks", "play_track", "play_radio", "stop_daemon",
+}
 AUDIO_CHUNK_SIZE = 1024 * 1024
 AUDIO_HEAD_BYTES = 256 * 1024
 AUDIO_HEAD_FRESH_SECONDS = 600
@@ -316,9 +323,14 @@ def runtime_info():
 
 
 class MusicBridge:
+    error_cls = ApiError
+
     def __init__(self, storage, port=8766, client_factory=None, oauth_client_factory=None,
-                 oauth_credentials_factory=None, public_client_factory=None):
+                 oauth_credentials_factory=None, public_client_factory=None, runtime_dir=None, mpd_factory=None):
         self.storage = Path(storage)
+        self.runtime_dir = Path(runtime_dir) if runtime_dir is not None else (self.storage / "runtime")
+        self.runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.meta_file = self.runtime_dir / "metadata.json"
         self.auth_file = self.storage / "browser.json"
         self.oauth_file = self.storage / "oauth.json"
         self.oauth_client_file = self.storage / "oauth_client.json"
@@ -346,10 +358,16 @@ class MusicBridge:
         self.headers = None
         self.pending_oauth = None
         self.meta = OrderedDict()
+        saved_meta = read_json(self.meta_file, {})
+        for key, val in list(saved_meta.items())[-1000:]:
+            if VIDEO_ID.fullmatch(str(key)) and isinstance(val, dict):
+                self.meta[key] = val
         self.audio_cache = OrderedDict()
         self.metadata_lock = RLock()
         self.runtime = runtime_info()
         self.settings = validate_settings(read_json(self.settings_file, DEFAULT_SETTINGS))
+        self.tmpfs_audio = YoutubeAudioCache(self.runtime_dir / "audio", self)
+        self.player = YoutubeWavePlayer(self, self.tmpfs_audio, self.runtime_dir, self.storage, mpd_factory=mpd_factory)
 
     def get_visitor_data(self, refresh=False):
         now = time.monotonic()
@@ -675,6 +693,108 @@ class MusicBridge:
             self.client = self.client_factory(headers)
         return self.client
 
+    def _persist_meta(self):
+        try:
+            atomic_json(self.meta_file, dict(self.meta))
+        except OSError:
+            pass
+
+    def require_authorized(self):
+        if not self.auth_method():
+            raise ApiError(401, "Connect YouTube Music in Settings")
+        if not self.runtime:
+            raise ApiError(503, "Playback needs Deno >= 2.3 or Node.js >= 22 on the moOde device")
+
+    def get_cached_or_meta_track(self, video_id):
+        with self.metadata_lock:
+            cached = self.meta.get(video_id)
+            if cached:
+                return dict(cached)
+        try:
+            return self.get_meta(video_id)
+        except Exception:
+            return None
+
+    def normalize_client_tracks(self, value):
+        if not isinstance(value, list) or not 1 <= len(value) <= 1000:
+            raise ApiError(400, "Provide between 1 and 1000 tracks")
+        clean = []
+        changed = False
+        for row in value:
+            if isinstance(row, str):
+                vid = valid_id(row, video=True)
+                track = self.get_cached_or_meta_track(vid) or {
+                    "id": vid, "file": self.stream_url(vid), "service": "youtube",
+                    "title": "Untitled", "artist": "", "album": "", "time": 0, "genre": "", "track": "",
+                }
+                clean.append(track)
+                continue
+            if not isinstance(row, dict):
+                raise ApiError(400, "Invalid track entry")
+            vid = valid_id(row.get("id"), video=True)
+            title = str(row.get("title") or "").strip()[:300] or "Untitled"
+            artist = str(row.get("artist") or "").strip()[:300]
+            album = str(row.get("album") or "").strip()[:300]
+            img = row.get("image") if isinstance(row.get("image"), str) and str(row.get("image")).startswith("https://") else None
+            try:
+                sec = max(0, int(float(row.get("time") or 0)))
+            except (TypeError, ValueError):
+                sec = 0
+            entry = {
+                "id": vid,
+                "file": self.stream_url(vid),
+                "service": "youtube",
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "albumId": row.get("albumId") if isinstance(row.get("albumId"), str) else None,
+                "artistId": row.get("artistId") if isinstance(row.get("artistId"), str) else None,
+                "image": img,
+                "time": sec,
+                "genre": "",
+                "track": "",
+                "liked": bool(row.get("liked")),
+            }
+            with self.metadata_lock:
+                prev = self.meta.get(vid)
+                if prev:
+                    if not entry["time"]:
+                        entry["time"] = prev.get("time") or 0
+                    if not entry["artistId"]:
+                        entry["artistId"] = prev.get("artistId")
+                    if not entry["albumId"]:
+                        entry["albumId"] = prev.get("albumId")
+                    if not entry["image"]:
+                        entry["image"] = prev.get("image")
+                self.meta[vid] = entry
+                self.meta.move_to_end(vid)
+                while len(self.meta) > 1000:
+                    self.meta.popitem(last=False)
+                changed = True
+            clean.append(entry)
+        if changed:
+            self._persist_meta()
+        return clean
+
+    def personal_seed_ids(self, recent_ids=None):
+        seeds = []
+        with self.lock:
+            if self.has_oauth_session():
+                try:
+                    liked, _, _ = self.oauth_liked_videos(max_items=10, with_details=False)
+                    seeds.extend(row["id"] for row in liked if VIDEO_ID.fullmatch(str(row.get("id") or "")))
+                except Exception:
+                    pass
+            else:
+                try:
+                    items = self.api().get_liked_songs(limit=10).get("tracks") or []
+                    seeds.extend(item["videoId"] for item in items if VIDEO_ID.fullmatch(str(item.get("videoId") or "")))
+                except Exception:
+                    pass
+        if recent_ids:
+            seeds.extend(vid for vid in reversed(recent_ids) if VIDEO_ID.fullmatch(str(vid or "")))
+        return list(dict.fromkeys(seeds))[:6]
+
     def stream_url(self, video_id):
         return f"http://127.0.0.1:{self.port}/youtube/stream/{valid_id(video_id, video=True)}"
 
@@ -862,6 +982,9 @@ class MusicBridge:
         # automatic hourly refreshes persist back to disk.
         self.client = self.oauth_client_factory(self.oauth_file, creds)
         self.meta.clear()
+        self._persist_meta()
+        self.tmpfs_audio.clear()
+        self.player.reset_account()
         with self.audio_lock:
             self.audio_cache.clear()
         return {
@@ -876,12 +999,28 @@ class MusicBridge:
     def dispatch(self, action, params, method="GET"):
         if action in MUTATIONS and method != "POST":
             raise ApiError(405, "This action requires POST")
+        if action == "get_state":
+            return self.player.snapshot()
+        if action == "stop_daemon":
+            return self.player.stop()
         if action == "prepare_track":
             # Browsing/favorites use the YTMusic session lock. Audio preparation
             # must not wait behind those library requests.
             video_id = valid_id(params.get("id"), video=True)
-            audio = self.audio(video_id)
-            return {"status": "ok", "track": audio.get("track")}
+            track = self.tmpfs_audio.ensure_ready(video_id)
+            return {"status": "ok", "track": track}
+        if action == "play_track":
+            return self.player.play_track(
+                params.get("id"),
+                append=bool(params.get("append")) and str(params.get("append")) not in {"0", "false"},
+                track_meta=params.get("track"),
+            )
+        if action == "play_playlist":
+            return self.player.start_playlist(params.get("tracks"), params.get("context"), params.get("source"))
+        if action == "add_tracks":
+            return self.player.append_tracks(params.get("tracks"))
+        if action == "play_radio":
+            return self.player.start_radio(params.get("seed") or params.get("id"), params.get("context"))
         with self.lock:
             try:
                 return self._dispatch(action, params)
@@ -918,6 +1057,9 @@ class MusicBridge:
             self.client = self.headers = None
             self.close_fast_extractor()
             self.meta.clear()
+            self._persist_meta()
+            self.tmpfs_audio.clear()
+            self.player.reset_account()
             with self.audio_lock:
                 self.audio_cache.clear()
             return {"status": "ok", "hasOAuthClient": self.saved_oauth_client() is not None}
@@ -940,6 +1082,9 @@ class MusicBridge:
             self.oauth_account_name = None
             self.headers, self.client = headers, client
             self.meta.clear()
+            self._persist_meta()
+            self.tmpfs_audio.clear()
+            self.player.reset_account()
             with self.audio_lock:
                 self.audio_cache.clear()
             return {"authorized": True, "authMethod": "browser", "accountName": account["accountName"],
@@ -1337,7 +1482,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 131072:
+            if not 0 < length <= 2 * 1024 * 1024:
                 raise ApiError(413, "Request is too large")
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload, dict) or not isinstance(payload.get("params", {}), dict):
@@ -1352,14 +1497,50 @@ class Handler(BaseHTTPRequestHandler):
             logging.warning("YouTube Music request failed (%s)", type(error).__name__)
             self.json_response(502, {"error": "YouTube Music request failed; reconnect or try again"})
 
+    def _serve_tmpfs_cached(self, video_id, tmpfs, range_value):
+        with tmpfs.open_cached(video_id) as stream:
+            size = os.fstat(stream.fileno()).st_size
+            first, last, status = audio_byte_range(range_value, size)
+            self.send_response(status)
+            self.send_header("Content-Type", "audio/mp4")
+            self.send_header("Content-Length", str(last - first + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            if self.command == "HEAD":
+                return True
+            stream.seek(first)
+            remaining = last - first + 1
+            while remaining > 0:
+                chunk = stream.read(min(65536, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+            return True
+
     def serve_audio(self):
         response = None
+        writer = None
         started = False
         try:
             video_id = valid_id(self.path.removeprefix("/youtube/stream/"), video=True)
             range_value = self.headers.get("Range")
             if range_value and (not re.fullmatch(r"bytes=\d*-\d*", range_value) or range_value == "bytes=-"):
                 raise ApiError(416, "Unsupported byte range")
+            tmpfs = getattr(self.server.bridge, "tmpfs_audio", None)
+            if isinstance(tmpfs, YoutubeAudioCache) and tmpfs.cached_path(video_id) is not None:
+                try:
+                    if self._serve_tmpfs_cached(video_id, tmpfs, range_value):
+                        started = True
+                        return
+                except ApiError as error:
+                    if error.status != 503:
+                        raise
             audio = self.server.bridge.audio(video_id)
 
             def open_chunk(first, last):
@@ -1413,10 +1594,14 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             started = True
             if self.command != "HEAD":
+                if first == 0 and last == size - 1 and isinstance(tmpfs, YoutubeAudioCache):
+                    writer = tmpfs.begin_stream_cache(video_id, size)
                 position = first
                 if prefix:
                     self.wfile.write(prefix)
                     self.wfile.flush()
+                    if writer is not None and not writer.write(prefix):
+                        writer = None
                     position += len(prefix)
                 retries = 0
                 while position <= last:
@@ -1432,6 +1617,8 @@ class Handler(BaseHTTPRequestHandler):
                             if position + len(chunk) > chunk_end + 1:
                                 raise ApiError(502, "Invalid YouTube audio range length")
                             self.wfile.write(chunk)
+                            if writer is not None and not writer.write(chunk):
+                                writer = None
                             position += len(chunk)
                     except requests.RequestException:
                         pass  # Resume from the last byte delivered, without repeating AAC frames.
@@ -1444,6 +1631,9 @@ class Handler(BaseHTTPRequestHandler):
                             raise ApiError(502, "YouTube audio download was interrupted")
                     else:
                         retries = 0
+                if writer is not None and position == size:
+                    writer.complete()
+                    writer = None
         except (BrokenPipeError, ConnectionResetError):
             pass  # MPD skipped/seeks a track; stop reading the upstream response.
         except Exception as error:
@@ -1454,6 +1644,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 logging.warning("YouTube audio relay interrupted (%s)", type(error).__name__)
         finally:
+            if writer is not None:
+                writer.abort()
             if response is not None:
                 response.close()
 
@@ -1462,13 +1654,34 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--storage", default="/var/local/www/youtube-music")
+    parser.add_argument("--runtime-dir", default="/dev/shm/youtube_music")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    runtime = Path(args.runtime_dir)
+    runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = (runtime / "bridge.lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("Another YouTube Music bridge is already running") from None
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    server.bridge = MusicBridge(args.storage, args.port)
+    server.daemon_threads = True
+    server.bridge = MusicBridge(args.storage, args.port, runtime_dir=runtime)
+
+    def shutdown(*_):
+        Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    server.bridge.player.start()
     if server.bridge.runtime:
         Thread(target=server.bridge.warm_runtime, daemon=True).start()
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        server.bridge.player.close()
+        lock.close()
 
 
 if __name__ == "__main__":

@@ -72,3 +72,18 @@ export interface YoutubeDeviceAuthPoll {
   playbackReady?: boolean;
   hasOAuthClient?: boolean;
 }
+
+export interface YoutubePlaylistSource {
+  id: string;
+  offset: number;
+}
+
+export interface YoutubeDaemonState {
+  active: boolean;
+  context_name?: string;
+  mode?: string;
+  preparing?: boolean;
+  buffered?: number;
+  history_count?: number;
+  last_error?: string | null;
+}

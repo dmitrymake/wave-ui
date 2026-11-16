@@ -34,8 +34,10 @@ if (!in_array($method, ['GET', 'POST'], true)) failYoutubeRequest(405, 'Use GET 
 
 $action = $_GET['action'] ?? '';
 $readActions = ['status', 'get_settings', 'search', 'get_home', 'get_playlists', 'get_playlist',
-                'get_album', 'get_artist', 'get_radio', 'get_lyrics', 'get_meta', 'get_favorites_ids'];
-$postActions = ['save_auth', 'start_device_auth', 'poll_device_auth', 'disconnect', 'save_settings', 'rate_song', 'batch_get_meta', 'prepare_track'];
+                'get_album', 'get_artist', 'get_radio', 'get_lyrics', 'get_meta', 'get_favorites_ids', 'get_state'];
+$postActions = ['save_auth', 'start_device_auth', 'poll_device_auth', 'disconnect', 'save_settings',
+                'rate_song', 'batch_get_meta', 'prepare_track', 'play_playlist', 'add_tracks',
+                'play_track', 'play_radio', 'stop_daemon'];
 if (!is_string($action) || !in_array($action, array_merge($readActions, $postActions), true)) {
     failYoutubeRequest(400, 'Unknown YouTube Music action');
 }
@@ -45,8 +47,8 @@ if (in_array($action, $postActions, true) && $method !== 'POST') {
 if ($method === 'POST') {
     $contentType = strtolower(trim(explode(';', $_SERVER['CONTENT_TYPE'] ?? '')[0]));
     if ($contentType !== 'application/json') failYoutubeRequest(415, 'Use application/json');
-    $body = file_get_contents('php://input', false, null, 0, 131073);
-    if (strlen($body) > 131072) failYoutubeRequest(413, 'Request is too large');
+    $body = file_get_contents('php://input', false, null, 0, 2097153);
+    if (strlen($body) > 2097152) failYoutubeRequest(413, 'Request is too large');
     $params = json_decode($body);
     if (!is_object($params)) failYoutubeRequest(400, 'Invalid JSON object');
 } else {

@@ -7,6 +7,7 @@ import YoutubeView from "../views/YoutubeView.svelte";
 import { YoutubeApi, YoutubeApiError } from "../../lib/youtube";
 import { YoutubeService } from "../../lib/youtubeService";
 import { youtubeStatus, youtubeMeta } from "../../lib/stores/youtube";
+import { clearPreparedYoutubeAudio } from "../../lib/sources/youtubeSource";
 import { navigationStack, setNavigationStack, setNavigationCallback, resetNavigation } from "../../lib/store";
 import type { YoutubeDetails, YoutubeTrack } from "../../lib/types/youtube";
 
@@ -21,10 +22,12 @@ function page(tracks: YoutubeTrack[], overrides: Partial<YoutubeDetails> = {}): 
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  clearPreparedYoutubeAudio();
   youtubeStatus.set({ authorized: true, playbackReady: true });
   youtubeMeta.set({});
   resetNavigation();
   setNavigationCallback(() => {});
+  vi.spyOn(YoutubeApi, "request").mockResolvedValue({ status: "ok" });
   vi.spyOn(YoutubeApi, "home").mockResolvedValue([]);
   vi.spyOn(YoutubeApi, "playlists").mockResolvedValue([]);
 });
@@ -67,17 +70,34 @@ describe("YouTube Music view", () => {
     await waitFor(() => expect(screen.getByText("Second song")).toBeInTheDocument(), { timeout: 3000 });
     expect(screen.queryByText("First song")).not.toBeInTheDocument();
   });
-  it("fetches every remaining page before Play all changes playback", async () => {
+  it("starts Play All immediately on the server daemon and passes pagination cursor", async () => {
     setNavigationStack([{ view: "root" }, { view: "youtube_playlist", data: { id: "PL_test" } }]);
-    vi.spyOn(YoutubeApi, "playlist").mockImplementation((_id, offset) => Promise.resolve(offset === 50
-      ? page([second], { nextOffset: 100, hasMore: false })
-      : page([first], { nextOffset: 50, hasMore: true })));
+    const playlistSpy = vi.spyOn(YoutubeApi, "playlist").mockResolvedValue(page([first], { nextOffset: 50, hasMore: true }));
     const play = vi.spyOn(YoutubeService, "playTracks").mockResolvedValue();
     const screen = render(YoutubeView);
     await waitFor(() => expect(screen.getByText("First song")).toBeInTheDocument());
     await fireEvent.click(screen.getByRole("button", { name: "Play All" }));
-    await waitFor(() => expect(play).toHaveBeenCalledWith([first, second]));
-    expect(YoutubeApi.playlist).toHaveBeenCalledWith("PL_test", 50);
+    await waitFor(() => expect(play).toHaveBeenCalledWith([first], "Playlist", { id: "PL_test", offset: 50 }));
+    expect(playlistSpy).toHaveBeenCalledTimes(1);
+  });
+  it("restores visited playlists from ViewCache on back navigation without refetching", async () => {
+    setNavigationStack([{ view: "root" }, { view: "youtube_playlist", data: { id: "PL_cached" } }]);
+    const playlistSpy = vi.spyOn(YoutubeApi, "playlist").mockResolvedValue(page([first]));
+    vi.spyOn(YoutubeApi, "album").mockResolvedValue(page([second], { title: "Album" }));
+    const screen = render(YoutubeView);
+    await waitFor(() => expect(screen.getByText("First song")).toBeInTheDocument());
+    setNavigationStack([{ view: "root" }, { view: "youtube_playlist", data: { id: "PL_cached" } }, { view: "youtube_album_details", data: { id: "MPREb_1" } }]);
+    await waitFor(() => expect(screen.getByText("Second song")).toBeInTheDocument());
+    setNavigationStack([{ view: "root" }, { view: "youtube_playlist", data: { id: "PL_cached" } }]);
+    await waitFor(() => expect(screen.getByText("First song")).toBeInTheDocument());
+    expect(playlistSpy).toHaveBeenCalledTimes(1);
+  });
+  it("launches My Mix personal radio from the dashboard Mixes row", async () => {
+    const radioSpy = vi.spyOn(YoutubeService, "startRadio").mockResolvedValue();
+    const screen = render(YoutubeView);
+    await waitFor(() => expect(screen.getByText("My Mix")).toBeInTheDocument());
+    await fireEvent.click(screen.getByText("My Mix"));
+    await waitFor(() => expect(radioSpy).toHaveBeenCalledWith("my_mix", "My Mix"));
   });
   it("shows the reconnect screen after an expired session", async () => {
     setNavigationStack([{ view: "root" }, { view: "youtube_playlist", data: { id: "PL_test" } }]);

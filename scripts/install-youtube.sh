@@ -16,11 +16,15 @@ sudo mkdir -p "$YOUTUBE_INSTALL_DIR"
 sudo python3 -m venv "$YOUTUBE_INSTALL_DIR/venv"
 sudo "$YOUTUBE_INSTALL_DIR/venv/bin/python" -m pip install --disable-pip-version-check \
   -r "$YOUTUBE_REPO_DIR/src/api/youtube-requirements.txt"
-sudo install -m 644 "$YOUTUBE_REPO_DIR/src/api/youtube-music.py" "$YOUTUBE_INSTALL_DIR/youtube-music.py"
-sudo install -m 644 "$YOUTUBE_REPO_DIR/src/api/youtube_solver.py" "$YOUTUBE_INSTALL_DIR/youtube_solver.py"
-sudo install -m 644 "$YOUTUBE_REPO_DIR/src/api/youtube-solver.js" "$YOUTUBE_INSTALL_DIR/youtube-solver.js"
+for module in youtube-music.py youtube_audio.py youtube_player.py youtube_solver.py youtube-solver.js youtube-requirements.txt; do
+  sudo install -m 644 "$YOUTUBE_REPO_DIR/src/api/$module" "$YOUTUBE_INSTALL_DIR/$module"
+done
 sudo install -m 644 "$YOUTUBE_REPO_DIR/src/api/wave-youtube-api.php" /var/www/wave-youtube-api.php
 sudo install -d -m 700 -o www-data -g www-data /var/local/www/youtube-music
+sudo tee /etc/tmpfiles.d/wave-youtube.conf >/dev/null <<'EOF'
+d /dev/shm/youtube_music 0755 www-data www-data -
+EOF
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/wave-youtube.conf
 
 # A supported JS runtime is required by yt-dlp's YouTube challenge solver.
 # Preserve an existing Deno/Node installation. Provision Deno on the 64-bit
@@ -57,8 +61,8 @@ fi
 
 sudo tee /etc/systemd/system/wave-youtube.service >/dev/null <<'EOF'
 [Unit]
-Description=WaveUI YouTube Music API and Audio Bridge
-After=network-online.target mpd.service
+Description=WaveUI YouTube Music API, Radio and Audio Bridge
+After=network-online.target mpd.service systemd-tmpfiles-setup.service
 Wants=network-online.target
 
 [Service]
@@ -70,12 +74,13 @@ Environment=DENO_DIR=/var/local/www/youtube-music/deno-cache
 ExecStart=/opt/wave-youtube/venv/bin/python /opt/wave-youtube/youtube-music.py
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=30
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/local/www/youtube-music
+ReadWritePaths=/var/local/www/youtube-music /dev/shm/youtube_music
 
 [Install]
 WantedBy=multi-user.target

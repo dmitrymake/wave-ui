@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2025 dmitrymake
-import { get } from "svelte/store";
+import { get, derived } from "svelte/store";
 import { registerTrackSource, type TrackSource, type SourceRoute } from "./trackSource";
 import { getYoutubeIdFromUrl, isYoutubeVideoId, youtubeStreamUrl } from "./youtubeUri";
 import { YoutubeApi, normalizeYoutubeTrack, isYoutubeAuthError } from "../youtube";
 import { YoutubeService, rememberYoutubeTracks } from "../youtubeService";
-import { youtubeMeta, youtubeFavorites, youtubeStatus, youtubeSettingsVersion } from "../stores/youtube";
+import { youtubeMeta, youtubeFavorites, youtubeStatus, youtubeSettingsVersion, youtubeState } from "../stores/youtube";
 import { currentSong, queue, status, activePlaylistTracks, activeMenuTab, navigateTo, resetNavigation, showToast, showModal } from "../store";
 import { mpdClient } from "../mpd/client";
 import { MpdParser } from "../mpd/parser";
@@ -288,7 +288,9 @@ export const youtubeSource: TrackSource = {
   async startRadioByTrack(track) {
     const id = getYoutubeIdFromUrl(track.file) ?? track.id;
     if (!isYoutubeVideoId(id)) return;
-    try { await YoutubeService.startRadio(id); } catch (error) {
+    try {
+      await YoutubeService.startRadio(id, track.title ? `Radio: ${track.title}` : undefined);
+    } catch (error) {
       showToast(error instanceof Error ? error.message : "Could not start YouTube Music radio", "error");
     }
   },
@@ -297,9 +299,7 @@ export const youtubeSource: TrackSource = {
     const artistId = id ? get(youtubeMeta)[id]?.artistId : undefined;
     try {
       if (!artistId) throw new Error("Artist radio is unavailable for this track");
-      const artist = await YoutubeApi.artist(artistId);
-      if (!artist.tracks.length) throw new Error("No artist tracks remain after filtering");
-      await YoutubeService.startRadio(artist.tracks[0].id);
+      await YoutubeService.startRadio(`artist:${artistId}`, track.artist ? `Radio: ${track.artist}` : undefined);
     } catch (error) {
       showToast(error instanceof Error ? error.message : "Could not start artist radio", "error");
     }
@@ -314,6 +314,22 @@ export const youtubeSource: TrackSource = {
     } catch (error) {
       showToast(error instanceof Error ? error.message : "Could not load lyrics", "error");
     }
+  },
+  daemon: {
+    state: derived(youtubeState, ($s) => ({
+      active: $s.active,
+      label: $s.context_name || "YouTube Mix",
+    })),
+    startPolling(): () => void {
+      void YoutubeService.refreshDaemonState();
+      const interval = setInterval(() => {
+        void YoutubeService.refreshDaemonState();
+      }, 5000);
+      return () => clearInterval(interval);
+    },
+    async stop(): Promise<void> {
+      await YoutubeService.stopDaemon();
+    },
   },
 };
 

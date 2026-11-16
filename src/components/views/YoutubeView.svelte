@@ -1,13 +1,15 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!-- Copyright (c) 2026 dmitrymake -->
 <script lang="ts">
-  import { onDestroy, untrack } from "svelte";
+  import { onMount, onDestroy, untrack } from "svelte";
   import { writable } from "svelte/store";
   import { YoutubeApi, isYoutubeAuthError } from "../../lib/youtube";
   import { YoutubeService, rememberYoutubeTracks } from "../../lib/youtubeService";
   import { youtubeStatus, youtubeSettingsVersion, youtubeFavorites, youtubeMeta } from "../../lib/stores/youtube";
   import { youtubeSearchFilter, YOUTUBE_SEARCH_FILTERS, fetchYoutubeMeta, youtubeSource } from "../../lib/sources/youtubeSource";
-  import { navigationStack, navIdentityKey, navigateTo, showToast, currentSong, status, assignHash } from "../../lib/store";
+  import { ViewCache } from "../../lib/yandexViewCache";
+  import { horizontalWheelScroll } from "../../lib/horizontalScroll";
+  import { navigationStack, navIdentityKey, navigateTo, showToast, currentSong, status, assignHash, updateTopEntry } from "../../lib/store";
   import { PlayerActions } from "../../lib/playback/player";
   import { ICONS } from "../../lib/icons";
   import TrackRow from "../TrackRow.svelte";
@@ -15,17 +17,32 @@
   import Input from "../ui/Input.svelte";
   import Button from "../ui/Button.svelte";
   import ImageLoader from "../ImageLoader.svelte";
+  import MediaCard from "../MediaCard.svelte";
   import YoutubeCards from "./youtube/YoutubeCards.svelte";
   import SkeletonGrid from "../SkeletonGrid.svelte";
   import Skeleton from "../Skeleton.svelte";
   import { countLabel } from "../../lib/format";
   import type { YoutubeTrack, YoutubeCard, YoutubeSection, YoutubeDetails, YoutubeSearchFilter } from "../../lib/types/youtube";
 
+  interface CachedYoutubeView {
+    title: string;
+    cover: string;
+    subtitle: string;
+    totalTracks?: number;
+    tracks: YoutubeTrack[];
+    cards: YoutubeCard[];
+    hiddenCount: number;
+    offset: number;
+    hasMore: boolean;
+  }
+
+  const viewCache = new ViewCache<CachedYoutubeView>(20);
   const tracksStore = writable<YoutubeTrack[]>([]);
   let tracks = $state<YoutubeTrack[]>([]);
   let cards = $state<YoutubeCard[]>([]);
   let sections = $state<YoutubeSection[]>([]);
   let playlists = $state<YoutubeCard[]>([]);
+  let dashboardLoaded = $state(false);
   let title = $state("");
   let cover = $state("");
   let subtitle = $state("");
@@ -35,13 +52,19 @@
   let loading = $state(false);
   let loadingMore = $state(false);
   let playingAll = $state(false);
+  let startingMix = $state(false);
   let hiddenCount = $state(0);
   let offset = $state(0);
   let hasMore = $state(false);
   let error = $state("");
   let reloadVersion = $state(0);
+  let lastSettingsVersion = -1;
   let loadSequence = 0;
+  let moreSequence = 0;
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  let loadMoreSentinel = $state<HTMLDivElement | null>(null);
+  let observer: IntersectionObserver | undefined;
+  const hasIntersectionObserver = typeof IntersectionObserver !== "undefined";
 
   const currentView = $derived($navigationStack[$navigationStack.length - 1]);
   const view = $derived(currentView?.view ?? "root");
@@ -58,27 +81,81 @@
   });
   const viewKey = $derived(navIdentityKey(view, currentView?.data));
 
+  function clearCaches() {
+    dashboardLoaded = false;
+    sections = [];
+    playlists = [];
+  }
+
+  $effect(() => {
+    const ver = $youtubeSettingsVersion;
+    if (lastSettingsVersion !== -1 && ver !== lastSettingsVersion) {
+      untrack(() => clearCaches());
+    }
+    lastSettingsVersion = ver;
+  });
+
   $effect(() => {
     void viewKey;
-    void $youtubeSettingsVersion;
-    void reloadVersion;
+    const settingsVer = $youtubeSettingsVersion;
+    const manualReload = reloadVersion;
     const mode = view;
     const data = currentView?.data ?? {};
-    if ($youtubeStatus.authorized) untrack(() => { void loadView(mode, data); });
-    else {
+    if ($youtubeStatus.authorized) {
+      untrack(() => {
+        void loadView(mode, data, `${settingsVer}:${manualReload}:${viewKey}`);
+      });
+    } else {
       loadSequence++;
       loading = false;
+      clearCaches();
+    }
+  });
+
+  onMount(() => {
+    if (typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (entries[0]?.isIntersecting && !loading && !loadingMore && hasMore && view === "youtube_playlist") {
+            void loadMore();
+          }
+        },
+        { rootMargin: "200px" },
+      );
+    }
+  });
+
+  $effect(() => {
+    if (loadMoreSentinel && observer) {
+      observer.observe(loadMoreSentinel);
     }
   });
 
   onDestroy(() => {
     loadSequence++;
     clearTimeout(searchTimer);
+    observer?.disconnect();
   });
 
-  function applyDetails(data: YoutubeDetails) {
+  function restoreCachedView(entry: CachedYoutubeView) {
+    title = entry.title;
+    cover = entry.cover;
+    subtitle = entry.subtitle;
+    totalTracks = entry.totalTracks;
+    tracks = entry.tracks;
+    tracksStore.set(tracks.map((track, index) => ({ ...track, _uid: `${track.id}:${index}` })));
+    cards = entry.cards;
+    hiddenCount = entry.hiddenCount;
+    offset = entry.offset;
+    hasMore = entry.hasMore;
+    loading = false;
+    loadingMore = false;
+    if (tracks[0]) youtubeSource.warmUri?.(tracks[0].file);
+  }
+
+  function applyDetails(data: YoutubeDetails, cacheKey?: string) {
     title = data.title;
-    cover = data.image ?? "";
+    cover = data.image ?? cover;
     totalTracks = data.trackCount ?? (data.hasMore ? totalTracks : data.tracks.length);
     tracks = data.tracks;
     tracksStore.set(tracks.map((track, index) => ({ ...track, _uid: `${track.id}:${index}` })));
@@ -89,6 +166,19 @@
     rememberYoutubeTracks(data.tracks);
     void fetchYoutubeMeta(data.tracks.filter((track) => !track.time).map((track) => track.file));
     if (data.tracks[0]) youtubeSource.warmUri?.(data.tracks[0].file);
+    if (cacheKey) {
+      viewCache.set(cacheKey, {
+        title,
+        cover,
+        subtitle,
+        totalTracks,
+        tracks,
+        cards,
+        hiddenCount,
+        offset,
+        hasMore,
+      });
+    }
   }
 
   function reportError(e: unknown) {
@@ -96,26 +186,23 @@
     return e instanceof Error ? e.message : "Could not load YouTube Music";
   }
 
-  async function loadView(mode: string, data: Record<string, unknown>) {
+  async function loadView(mode: string, data: Record<string, unknown>, cacheKey: string) {
     const seq = ++loadSequence;
     clearTimeout(searchTimer);
-    loading = true;
     loadingMore = false;
     error = "";
-    tracks = [];
-    tracksStore.set([]);
-    cards = [];
-    sections = [];
-    hasMore = false;
-    hiddenCount = 0;
-    title = typeof data.title === "string" ? data.title : "";
-    cover = typeof data.image === "string" ? data.image : "";
-    subtitle = typeof data.subtitle === "string" ? data.subtitle : "";
-    totalTracks = typeof data.trackCount === "number" ? data.trackCount : undefined;
-    try {
-      if (mode === "root") {
-        title = "YouTube Music";
-        searchQuery = "";
+
+    if (mode === "root") {
+      title = "YouTube Music";
+      searchQuery = "";
+      if (dashboardLoaded && reloadVersion === 0) {
+        loading = false;
+        const firstHome = sections.flatMap((s) => s.tracks)[0];
+        if (firstHome) youtubeSource.warmUri?.(firstHome.file);
+        return;
+      }
+      loading = true;
+      try {
         const [home, library] = await Promise.allSettled([YoutubeApi.home(), YoutubeApi.playlists()]);
         if (seq !== loadSequence) return;
         sections = home.status === "fulfilled" ? home.value.map((section) => ({ ...section,
@@ -127,15 +214,57 @@
         void fetchYoutubeMeta(homeTracks.filter((track) => !track.time).map((track) => track.file));
         if (homeTracks[0]) youtubeSource.warmUri?.(homeTracks[0].file);
         const failures = [home, library].filter((result) => result.status === "rejected");
-        if (failures.length) error = reportError((failures[0] as PromiseRejectedResult).reason);
-      } else if (mode === "youtube_search") {
-        searchQuery = String(data.query ?? "");
-        searchFilter = youtubeSearchFilter(data.filter);
-        title = "Search results";
-        if (!searchQuery.trim()) return;
+        if (failures.length === 2) error = reportError((failures[0] as PromiseRejectedResult).reason);
+        else dashboardLoaded = true;
+      } catch (e) {
+        if (seq === loadSequence) error = reportError(e);
+      } finally {
+        if (seq === loadSequence) loading = false;
+      }
+      return;
+    }
+
+    if (mode === "youtube_search") {
+      searchQuery = String(data.query ?? "");
+      searchFilter = youtubeSearchFilter(data.filter);
+      title = "Search results";
+      if (!searchQuery.trim()) {
+        tracks = [];
+        tracksStore.set([]);
+        cards = [];
+        hasMore = false;
+        loading = false;
+        return;
+      }
+      const cached = viewCache.get(cacheKey);
+      if (cached) {
+        restoreCachedView(cached);
+        return;
+      }
+    } else {
+      const cached = viewCache.get(cacheKey);
+      if (cached) {
+        restoreCachedView(cached);
+        return;
+      }
+    }
+
+    loading = true;
+    tracks = [];
+    tracksStore.set([]);
+    cards = [];
+    hasMore = false;
+    hiddenCount = 0;
+    title = typeof data.title === "string" ? data.title : "";
+    cover = typeof data.image === "string" ? data.image : "";
+    subtitle = typeof data.subtitle === "string" ? data.subtitle : "";
+    totalTracks = typeof data.trackCount === "number" ? data.trackCount : undefined;
+
+    try {
+      if (mode === "youtube_search") {
         const results = await YoutubeApi.search(searchQuery, searchFilter);
         if (seq !== loadSequence) return;
-        applyDetails({ ...results, title: "Search results" });
+        applyDetails({ ...results, title: "Search results" }, cacheKey);
       } else {
         const id = String(data.id ?? "");
         let result: YoutubeDetails;
@@ -145,7 +274,10 @@
         else if (mode === "youtube_radio") result = await YoutubeApi.radio(id);
         else throw new Error("Unknown YouTube Music view");
         if (seq !== loadSequence) return;
-        applyDetails(result);
+        if (result.title && !isFavorites) {
+          updateTopEntry({ title: result.title, ...(result.image ? { image: result.image } : {}) });
+        }
+        applyDetails(result, cacheKey);
       }
     } catch (e) {
       if (seq === loadSequence) error = reportError(e);
@@ -172,9 +304,27 @@
     navigateTo(target, { id: card.id, title: card.title, image: card.image, subtitle: card.subtitle, trackCount: card.trackCount });
   }
 
+  async function startMix(seed = "my_mix", label = "My Mix") {
+    if (!$youtubeStatus.playbackReady) {
+      showToast("Playback needs Deno 2.3+ or Node.js 22+ on moOde", "error");
+      return;
+    }
+    if (startingMix) return;
+    startingMix = true;
+    try {
+      await YoutubeService.startRadio(seed, label);
+    } catch (e) {
+      showToast(reportError(e), "error");
+    } finally {
+      startingMix = false;
+    }
+  }
+
   async function loadMore() {
     if (loadingMore || !hasMore || view !== "youtube_playlist") return;
     const seq = loadSequence;
+    const mseq = ++moreSequence;
+    const cacheKey = `${$youtubeSettingsVersion}:${reloadVersion}:${viewKey}`;
     loadingMore = true;
     try {
       const page = await YoutubeApi.playlist(String(currentView?.data?.id), offset);
@@ -185,38 +335,36 @@
       offset = page.nextOffset ?? offset;
       hasMore = page.hasMore === true;
       rememberYoutubeTracks(page.tracks);
+      void fetchYoutubeMeta(page.tracks.filter((track) => !track.time).map((track) => track.file));
+      viewCache.set(cacheKey, { title, cover, subtitle, totalTracks, tracks, cards, hiddenCount, offset, hasMore });
     } catch (e) {
       if (seq === loadSequence) error = reportError(e);
     } finally {
-      if (seq === loadSequence) loadingMore = false;
+      if (mseq === moreSequence) loadingMore = false;
     }
   }
 
   async function playAll(append = false) {
     if (playingAll || !tracks.length) return;
-    const seq = loadSequence;
-    const playlistId = view === "youtube_playlist" ? String(currentView?.data?.id) : null;
-    let all = [...tracks];
-    let nextOffset = offset;
-    let more = hasMore;
+    if (!append && !$youtubeStatus.playbackReady) {
+      showToast("Playback needs Deno 2.3+ or Node.js 22+ on moOde", "error");
+      return;
+    }
+    const playlistId = view === "youtube_playlist" ? String(currentView?.data?.id ?? "") : "";
+    const contextTitle = headerTitle || "YouTube Playlist";
+    const source = !append && playlistId && hasMore ? { id: playlistId, offset } : null;
     playingAll = true;
     try {
-      // Include every playlist page, applying the saved filters on the server.
-      // Finish fetching before replacing the queue, so a failed page keeps playback intact.
-      while (playlistId && more) {
-        const page = await YoutubeApi.playlist(playlistId, nextOffset);
-        if (seq !== loadSequence) return;
-        if (page.hasMore && (!page.nextOffset || page.nextOffset <= nextOffset)) throw new Error("Could not load the remaining playlist tracks");
-        all.push(...page.tracks);
-        nextOffset = page.nextOffset ?? nextOffset;
-        more = page.hasMore === true;
+      if (append) {
+        await YoutubeService.addTracks(tracks);
+      } else {
+        await YoutubeService.playTracks(tracks, contextTitle, source);
       }
-      if (seq !== loadSequence) return;
-      if (append) { rememberYoutubeTracks(all); await PlayerActions.addAllToQueue(all); }
-      else await YoutubeService.playTracks(all);
     } catch (e) {
       showToast(reportError(e), "error");
-    } finally { playingAll = false; }
+    } finally {
+      playingAll = false;
+    }
   }
 
   function playTrack(track: YoutubeTrack, list: YoutubeTrack[] = tracks, index = -1) {
@@ -225,7 +373,6 @@
     const next = index >= 0 ? list[index + 1] : undefined;
     if (next) setTimeout(() => youtubeSource.warmUri?.(next.file), 600);
   }
-
 </script>
 
 {#if !$youtubeStatus.authorized}
@@ -260,9 +407,23 @@
       {/if}
       {#if isDashboard}
         <div class="content-padded">
-          {#if loading}
+          {#if loading && !dashboardLoaded}
+            <SkeletonGrid count={2} layout="horizontal" skeletonCard={false} heading="Mixes" />
             <SkeletonGrid count={4} layout="horizontal" skeletonCard={false} heading="Collection & Mixes" />
           {:else}
+            <h2 class="header-label">Mixes</h2>
+            <div class="music-grid horizontal section-mb identity-grid" onwheel={horizontalWheelScroll}>
+              <MediaCard
+                title={startingMix ? "Starting…" : "My Mix"}
+                titleCenter
+                coverStyle="background: var(--grad-vibe);"
+                onactivate={() => startMix("my_mix", "My Mix")}
+              >
+                {#snippet cover()}<div class="icon-wrap">{@html ICONS.RADIO}</div>{/snippet}
+                {#snippet sub()}<div class="card-sub">Personal radio</div>{/snippet}
+              </MediaCard>
+            </div>
+
             <h2 class="header-label">Collection & Mixes</h2>
             <YoutubeCards cards={collectionCards} onopen={openCard} />
           {/if}
@@ -307,11 +468,23 @@
               {/if}
             </div>
             <div class="header-actions">
-              <Button variant="primary" disabled={loading || playingAll || loadingMore || !tracks.length || !$youtubeStatus.playbackReady} onclick={() => playAll()}>
+              <Button variant="primary" disabled={loading || playingAll || !tracks.length || !$youtubeStatus.playbackReady} onclick={() => playAll()}>
                 {playingAll ? "Loading…" : "Play All"}
               </Button>
-              <Button variant="secondary" disabled={loading || playingAll || loadingMore || !tracks.length} onclick={() => playAll(true)}>To Queue</Button>
-              </div>
+              {#if view === "youtube_artist_details" && currentView?.data?.id}
+                <Button variant="secondary" disabled={loading || startingMix || !$youtubeStatus.playbackReady}
+                  onclick={() => startMix(`artist:${String(currentView?.data?.id)}`, `Radio: ${headerTitle || "Artist"}`)}>
+                  <span class="icon-inline">{@html ICONS.RADIO}</span> Artist Radio
+                </Button>
+              {:else if view === "youtube_album_details" && currentView?.data?.id}
+                <Button variant="secondary" disabled={loading || startingMix || !$youtubeStatus.playbackReady}
+                  onclick={() => startMix(`album:${String(currentView?.data?.id)}`, `Mix: ${headerTitle || "Album"}`)}>
+                  <span class="icon-inline">{@html ICONS.RADIO}</span> Mix
+                </Button>
+              {:else}
+                <Button variant="secondary" disabled={loading || playingAll || !tracks.length} onclick={() => playAll(true)}>To Queue</Button>
+              {/if}
+            </div>
           </div>
         </div>
         {/if}
@@ -326,7 +499,13 @@
     {/snippet}
     {#snippet footer()}
       {#if hasMore}
-        <div class="load-more"><Button variant="secondary" disabled={loadingMore || playingAll} onclick={loadMore}>{loadingMore ? "Loading…" : "Load more"}</Button></div>
+        <div class="loading-footer">
+          {#if loadingMore}<div class="spinner"></div>{/if}
+          {#if !hasIntersectionObserver}
+            <Button variant="secondary" disabled={loadingMore || playingAll} onclick={loadMore}>{loadingMore ? "Loading…" : "Load more"}</Button>
+          {/if}
+          <div bind:this={loadMoreSentinel} class="load-more-sentinel"></div>
+        </div>
       {/if}
     {/snippet}
   </BaseList>
@@ -340,5 +519,10 @@
   select { background: var(--c-surface-input); color: var(--c-text-primary); border: var(--border-default); border-radius: var(--radius-md); padding: var(--space-2); min-height: var(--control-h-lg); max-width: 40%; font-size: var(--text-base); }
   .error-panel { color: var(--c-error); }
   .filter-hint { color: var(--c-text-muted); font-size: var(--text-sm); }
-  .load-more { display: flex; justify-content: center; padding: var(--space-4); }
+  .identity-grid :global(.card-sub-row) { justify-content: center; }
+  .icon-inline { display: inline-flex; align-items: center; }
+  .icon-inline :global(svg) { width: var(--icon-size-sm); height: var(--icon-size-sm); stroke-width: var(--icon-stroke-width); }
+  .loading-footer { padding: var(--space-4); display: flex; flex-direction: column; align-items: center; gap: var(--space-2); }
+  .spinner { margin: var(--space-0) auto; }
+  .load-more-sentinel { height: var(--space-5); width: 100%; }
 </style>

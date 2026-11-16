@@ -6,6 +6,7 @@ import { isYoutubeVideoId, youtubeStreamUrl } from "./sources/youtubeUri";
 import type {
   YoutubeTrack, YoutubeCard, YoutubeResults, YoutubeDetails, YoutubeSection,
   YoutubeSearchFilter, YoutubeSettings, YoutubeStatus, YoutubeDeviceAuthStart, YoutubeDeviceAuthPoll,
+  YoutubeDaemonState, YoutubePlaylistSource,
 } from "./types/youtube";
 
 // Same-origin PHP on both HTTP and HTTPS; Vite proxies this path in development.
@@ -197,5 +198,36 @@ export const YoutubeApi = {
   },
   async saveSettings(value: YoutubeSettings): Promise<YoutubeSettings> {
     return settings(await this.request("save_settings", { ...value }, "POST"));
+  },
+  async getState(): Promise<YoutubeDaemonState> {
+    const value = await this.request<Record<string, unknown>>("get_state", {}, "GET", 10000);
+    return {
+      active: value.active === true,
+      context_name: optionalString(value.context_name),
+      mode: optionalString(value.mode),
+      preparing: value.preparing === true,
+      buffered: typeof value.buffered === "number" ? value.buffered : undefined,
+      history_count: typeof value.history_count === "number" ? value.history_count : undefined,
+      last_error: typeof value.last_error === "string" ? value.last_error : null,
+    };
+  },
+  async stopDaemon(): Promise<void> {
+    await this.request("stop_daemon", {}, "POST", 15000);
+  },
+  async playPlaylist(
+    tracks: YoutubeTrack[],
+    context = "YouTube Playlist",
+    source: YoutubePlaylistSource | null = null,
+  ): Promise<{ status: string; buffered?: number }> {
+    return this.request("play_playlist", { tracks, context, ...(source ? { source } : {}) }, "POST", 75000);
+  },
+  async addTracks(tracks: YoutubeTrack[]): Promise<{ status: string; added?: number }> {
+    return this.request("add_tracks", { tracks }, "POST", 30000);
+  },
+  async playTrack(id: string, append = false, track?: Partial<YoutubeTrack>): Promise<{ status: string; mpd_id?: number; track?: unknown }> {
+    return this.request("play_track", { id, append: append ? 1 : 0, ...(track ? { track } : {}) }, "POST", 75000);
+  },
+  async playRadio(seed = "my_mix", context?: string): Promise<{ status: string; context?: string; tracks?: number }> {
+    return this.request("play_radio", { seed, ...(context ? { context } : {}) }, "POST", 75000);
   },
 };

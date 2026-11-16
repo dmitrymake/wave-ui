@@ -6,6 +6,7 @@
 // `./<service>Source.ts` exporting a TrackSource with `id`, `matches()`,
 // `routes` (SourceRoute[]) and optional `daemon`, then import it below for its
 // side-effect `registerTrackSource(...)` call. No router/player changes needed.
+import { derived, get } from "svelte/store";
 import type { DaemonBanner, SourceRoute } from "./trackSource";
 import { listTrackSources } from "./trackSource";
 export * from "./trackSource";
@@ -14,9 +15,7 @@ import "./yandexSource";
 import "./youtubeSource";
 
 /**
- * All daemons exposed by registered sources, in registration order. Most apps
- * show only the first active one (see getActiveDaemon), but a second streaming
- * source (YouTube Music) gets its own banner instead of being silently dropped.
+ * All daemons exposed by registered sources, in registration order.
  */
 export function listActiveDaemons(): DaemonBanner[] {
   return listTrackSources()
@@ -25,12 +24,30 @@ export function listActiveDaemons(): DaemonBanner[] {
 }
 
 /**
- * The daemon of the first registered source that exposes a `.daemon` capability,
- * if any. Kept for backward compat; prefer listActiveDaemons() when adding a
- * second streaming source with its own daemon.
+ * Combined daemon banner across all streaming sources (Yandex Vibe, YouTube Mix, etc.).
+ * Surfaces whichever source daemon is currently active and stops the active one(s).
  */
 export function getActiveDaemon(): DaemonBanner | undefined {
-  return listTrackSources().find((s) => s.daemon)?.daemon;
+  const daemons = listActiveDaemons();
+  if (daemons.length === 0) return undefined;
+  if (daemons.length === 1) return daemons[0];
+  return {
+    state: derived(
+      daemons.map((d) => d.state),
+      (states) => states.find((s) => s.active) ?? { active: false, label: null },
+    ),
+    startPolling(): () => void {
+      const stops = daemons.map((d) => d.startPolling());
+      return () => {
+        for (const stop of stops) stop();
+      };
+    },
+    async stop(): Promise<void> {
+      for (const d of daemons) {
+        if (get(d.state).active) await d.stop();
+      }
+    },
+  };
 }
 
 /** Every route declared by every registered source, in registration order. */
