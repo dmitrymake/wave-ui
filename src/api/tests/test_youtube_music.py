@@ -172,10 +172,11 @@ class BridgeTests(unittest.TestCase):
     def test_audio_resolves_to_audio_only_and_reuses_short_lived_link(self):
         self.bridge.runtime = ("node", "/usr/bin/node")
         downloader = Mock()
-        downloader.extract_info.return_value = {"url": "https://cdn.googlevideo.com/audio", "vcodec": "none", "http_headers": {}}
+        downloader.extract_info.return_value = {"url": "https://cdn.googlevideo.com/audio?clen=4096", "vcodec": "none", "http_headers": {}}
         with patch.object(youtube, "YoutubeDL") as constructor:
             constructor.return_value.__enter__.return_value = downloader
             first = self.bridge.audio(ID)
+            self.assertEqual(first["size"], 4096)
             self.assertIs(first, self.bridge.audio(ID))
             self.bridge.audio(ID, refresh=True)
         self.assertEqual(downloader.extract_info.call_count, 2)
@@ -383,6 +384,14 @@ class BridgeTests(unittest.TestCase):
                     }],
                     "pageInfo": {"totalResults": 1},
                 }
+            elif url.endswith("/videos") and "wxyz0123456" in (params or {}).get("id", "").split(","):
+                resp.json.return_value = {
+                    "items": [{
+                        "id": "wxyz0123456",
+                        "snippet": {"title": "Harder Better", "videoOwnerChannelTitle": "Daft Punk - Topic"},
+                        "contentDetails": {"duration": "PT3M45S"},
+                    }]
+                }
             elif url.endswith("/videos") and (params or {}).get("id") == ID:
                 resp.json.return_value = {
                     "items": [{
@@ -421,6 +430,15 @@ class BridgeTests(unittest.TestCase):
 
         searched = bridge.dispatch("search", {"query": "Daft Punk"})["tracks"]
         self.assertEqual(searched[0]["title"], "Public Search Track")
+
+        # batch_get_meta resolves missing durations in a single YouTube Data API videos call.
+        id3 = "wxyz0123456"
+        bridge.track(song(id3, duration="0"))
+        batch = bridge.dispatch("batch_get_meta", {"ids": [id3, "missing0001"]}, "POST")
+        self.assertEqual(batch[id3]["time"], 225)
+        self.assertEqual(batch[id3]["artist"], "Artist")
+        self.assertIsNone(batch["missing0001"])
+        oauth_client.get_song.assert_not_called()
 
         rated = bridge.dispatch("rate_song", {"id": ID, "rating": "LIKE"}, "POST")
         self.assertEqual(rated["status"], "ok")
@@ -508,6 +526,23 @@ class AudioRelayTests(unittest.TestCase):
             responses.append(response)
         with patch.object(youtube, "AUDIO_CHUNK_SIZE", 4), patch.object(youtube.requests, "get", side_effect=responses):
             handler.serve_audio()
+        self.assertEqual(handler.wfile.getvalue(), b"abcdefgh")
+
+    def test_prefetched_ram_head_streams_immediately_and_fetches_only_remainder(self):
+        handler = self.handler()
+        handler.server.bridge.audio.return_value.update({
+            "size": 8,
+            "head": b"abcd",
+            "head_at": youtube.time.monotonic(),
+            "content_type": "audio/mp4",
+        })
+        tail = self.response()
+        tail.headers["Content-Range"] = "bytes 4-7/8"
+        tail.iter_content.return_value = [b"efgh"]
+        with patch.object(youtube, "AUDIO_CHUNK_SIZE", 4), patch.object(youtube.requests, "get", return_value=tail) as request:
+            handler.serve_audio()
+        request.assert_called_once()
+        self.assertEqual(request.call_args.kwargs["headers"]["Range"], "bytes=4-7")
         self.assertEqual(handler.wfile.getvalue(), b"abcdefgh")
 
     def test_suffix_and_invalid_seek_ranges(self):

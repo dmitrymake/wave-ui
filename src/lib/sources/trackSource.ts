@@ -58,6 +58,9 @@ export interface TrackSource {
   /** Warm a provider's audio link before MPD is asked to open it. */
   prepareUri?(uri: string, signal?: AbortSignal): Promise<void>;
 
+  /** Opportunistically pre-warm a track URI in the background (hover/pointerdown/view load). */
+  warmUri?(uri: string): void;
+
   /** Append a uri this source owns to the queue. Returns true if handled. */
   addToQueue?(uri: string): Promise<boolean>;
 

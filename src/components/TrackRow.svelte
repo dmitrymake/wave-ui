@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!-- Copyright (c) 2025 dmitrymake -->
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import type { Track } from "../lib/types";
   import TrackThumb from "./TrackThumb.svelte";
   import Skeleton from "./Skeleton.svelte";
@@ -51,6 +52,8 @@
   } = $props();
 
   let isHovering = $state(false);
+  let warmTimer: ReturnType<typeof setTimeout> | undefined;
+  onDestroy(() => clearTimeout(warmTimer));
 
   // The streaming source (today only Yandex) that owns this track, if any. Drives
   // the brand icon, vibe actions and stream-aware now-playing/artist handling
@@ -150,6 +153,26 @@
     }
     onartistclick?.(track);
   }
+
+  function handleMouseEnter() {
+    isHovering = true;
+    clearTimeout(warmTimer);
+    if (source?.warmUri && track.file && !isExactActive && !isPlayingFile && !loadingRow) {
+      const file = track.file;
+      warmTimer = setTimeout(() => source?.warmUri?.(file), 120);
+    }
+  }
+
+  function handleMouseLeave() {
+    isHovering = false;
+    clearTimeout(warmTimer);
+  }
+
+  function handlePointerDown(e: PointerEvent) {
+    if (!source?.warmUri || !track.file || isExactActive || isPlayingFile || loadingRow) return;
+    if ((e.target as HTMLElement | null)?.closest?.("button, a, input, [role='slider']")) return;
+    source.warmUri(track.file);
+  }
 </script>
 
 <!-- Row is a listitem with row-level activation (Enter/Space plays) plus nested
@@ -164,8 +187,9 @@
   class:editable={isEditable}
   onclick={() => !isExactActive && !loadingRow && onplay?.()}
   onkeydown={handleKeyDown}
-  onmouseenter={() => (isHovering = true)}
-  onmouseleave={() => (isHovering = false)}
+  onmouseenter={handleMouseEnter}
+  onmouseleave={handleMouseLeave}
+  onpointerdown={handlePointerDown}
   use:longpress
   onlongpress={handleLongPress}
   role="listitem"

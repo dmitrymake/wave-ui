@@ -2,8 +2,8 @@
 // Copyright (c) 2026 dmitrymake
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
-import { youtubeSource, youtubeRoutes, fetchYoutubeMeta } from "../sources/youtubeSource";
-import { youtubeMeta, youtubeFavorites } from "../stores/youtube";
+import { youtubeSource, youtubeRoutes, fetchYoutubeMeta, clearPreparedYoutubeAudio } from "../sources/youtubeSource";
+import { youtubeMeta, youtubeFavorites, youtubeStatus } from "../stores/youtube";
 import { YoutubeApi } from "../youtube";
 import { sourceLikesVersion } from "../playerHelpers";
 import { navIdentityKey } from "../stores/navigation";
@@ -22,6 +22,7 @@ beforeEach(() => {
   sendMock.mockReset().mockResolvedValue("Id: 75\nOK\n");
   youtubeMeta.set({});
   youtubeFavorites.set(new Set());
+  clearPreparedYoutubeAudio();
 });
 
 describe("YouTube queue metadata loading", () => {
@@ -145,6 +146,21 @@ describe("YouTube Music source", () => {
     vi.spyOn(YoutubeApi, "request").mockRejectedValue(new Error("Audio unavailable"));
     await expect(youtubeSource.prepareUri?.(uri)).rejects.toThrow("Audio unavailable");
     expect(sendMock).not.toHaveBeenCalled();
+  });
+  it("pre-warms audio in the background and skips duplicate prepare_track round-trips on click", async () => {
+    youtubeStatus.set({ authorized: true, playbackReady: true });
+    const prepare = vi.spyOn(YoutubeApi, "request").mockResolvedValue({
+      status: "ok",
+      track: { id, file: uri, title: "Fast Song", artist: "Artist", time: 210, service: "youtube" },
+    });
+    youtubeSource.warmUri?.(uri);
+    await new Promise((r) => setTimeout(r, 0));
+    await youtubeSource.prepareUri?.(uri);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(get(youtubeMeta)[id]?.time).toBe(210);
+    youtubeStatus.set({ authorized: false, playbackReady: true });
+    await youtubeSource.prepareUri?.(uri);
+    expect(prepare).toHaveBeenCalledTimes(2);
   });
   it("hydrates queue and current-song metadata and maintains stream duration", () => {
     youtubeMeta.set({ [id]: { ...track, id, title: "Song", artist: "Artist", time: 185, service: "youtube" } });

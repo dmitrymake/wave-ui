@@ -5,7 +5,7 @@ import { registerTrackSource, type TrackSource, type SourceRoute } from "./track
 import { getYoutubeIdFromUrl, isYoutubeVideoId, youtubeStreamUrl } from "./youtubeUri";
 import { YoutubeApi, normalizeYoutubeTrack, isYoutubeAuthError } from "../youtube";
 import { YoutubeService, rememberYoutubeTracks } from "../youtubeService";
-import { youtubeMeta, youtubeFavorites, youtubeStatus } from "../stores/youtube";
+import { youtubeMeta, youtubeFavorites, youtubeStatus, youtubeSettingsVersion } from "../stores/youtube";
 import { currentSong, queue, status, activePlaylistTracks, activeMenuTab, navigateTo, resetNavigation, showToast, showModal } from "../store";
 import { mpdClient } from "../mpd/client";
 import { MpdParser } from "../mpd/parser";
@@ -38,6 +38,19 @@ export const youtubeRoutes: SourceRoute[] = [
 const pendingMeta = new Map<string, Promise<void>>();
 const failedMeta = new Map<string, number>();
 const preparingAudio = new Map<string, Promise<unknown>>();
+const preparedUntil = new Map<string, number>();
+const PREPARED_AUDIO_TTL_MS = 10 * 60 * 1000;
+
+export function clearPreparedYoutubeAudio(): void {
+  preparedUntil.clear();
+}
+
+youtubeStatus.subscribe((s) => {
+  if (!s.authorized) preparedUntil.clear();
+});
+youtubeSettingsVersion.subscribe(() => {
+  preparedUntil.clear();
+});
 
 function metadataFallback(row: Track): Track {
   return { ...row, title: row.title || row.file.split("/").pop() || row.file,
@@ -179,11 +192,22 @@ export const youtubeSource: TrackSource = {
   async prepareUri(uri, signal) {
     const id = getYoutubeIdFromUrl(uri);
     if (!id) return;
+    if (signal?.aborted) throw new DOMException("Playback selection changed", "AbortError");
+    if ((preparedUntil.get(id) ?? 0) > Date.now()) return;
     let request = preparingAudio.get(id);
     if (!request) {
       request = YoutubeApi.request<{ track?: unknown }>("prepare_track", { id }, "POST");
       preparingAudio.set(id, request);
-      void request.finally(() => { if (preparingAudio.get(id) === request) preparingAudio.delete(id); }).catch(() => {});
+      void request.then((value) => {
+        preparedUntil.set(id, Date.now() + PREPARED_AUDIO_TTL_MS);
+        while (preparedUntil.size > 100) {
+          const oldest = preparedUntil.keys().next().value;
+          if (oldest === undefined) break;
+          preparedUntil.delete(oldest);
+        }
+        const meta = normalizeYoutubeTrack((value as { track?: unknown })?.track);
+        if (meta) rememberYoutubeTracks([meta]);
+      }).finally(() => { if (preparingAudio.get(id) === request) preparingAudio.delete(id); }).catch(() => {});
     }
     const response = await new Promise<{ track?: unknown }>((resolve, reject) => {
       const abort = () => reject(new DOMException("Playback selection changed", "AbortError"));
@@ -198,6 +222,13 @@ export const youtubeSource: TrackSource = {
       currentSong.update((song) => getYoutubeIdFromUrl(song.file) === id ? { ...song, time: meta.time } : song);
       if (getYoutubeIdFromUrl(get(currentSong).file) === id) status.update((s) => ({ ...s, duration: meta.time || s.duration }));
     }
+  },
+  warmUri(uri) {
+    const id = getYoutubeIdFromUrl(uri);
+    const st = get(youtubeStatus);
+    if (!id || !st.authorized || !st.playbackReady) return;
+    if ((preparedUntil.get(id) ?? 0) > Date.now() || preparingAudio.has(id) || preparingAudio.size >= 2) return;
+    void this.prepareUri?.(uri).catch(() => {});
   },
   async playUri(uri, currentPos, isCurrent = () => true) {
     const id = getYoutubeIdFromUrl(uri);

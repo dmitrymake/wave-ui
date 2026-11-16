@@ -6,7 +6,7 @@
   import { YoutubeApi, isYoutubeAuthError } from "../../lib/youtube";
   import { YoutubeService, rememberYoutubeTracks } from "../../lib/youtubeService";
   import { youtubeStatus, youtubeSettingsVersion, youtubeFavorites, youtubeMeta } from "../../lib/stores/youtube";
-  import { youtubeSearchFilter, YOUTUBE_SEARCH_FILTERS, fetchYoutubeMeta } from "../../lib/sources/youtubeSource";
+  import { youtubeSearchFilter, YOUTUBE_SEARCH_FILTERS, fetchYoutubeMeta, youtubeSource } from "../../lib/sources/youtubeSource";
   import { navigationStack, navIdentityKey, navigateTo, showToast, currentSong, status, assignHash } from "../../lib/store";
   import { PlayerActions } from "../../lib/playback/player";
   import { ICONS } from "../../lib/icons";
@@ -88,6 +88,7 @@
     hasMore = data.hasMore === true;
     rememberYoutubeTracks(data.tracks);
     void fetchYoutubeMeta(data.tracks.filter((track) => !track.time).map((track) => track.file));
+    if (data.tracks[0]) youtubeSource.warmUri?.(data.tracks[0].file);
   }
 
   function reportError(e: unknown) {
@@ -121,8 +122,10 @@
           cards: section.cards.filter((card) => !(card.kind === "playlist" && card.id === "LM")),
         })).filter((section) => section.cards.length || section.tracks.length || section.hiddenCount) : [];
         playlists = library.status === "fulfilled" ? library.value : [];
-        rememberYoutubeTracks(sections.flatMap((section) => section.tracks));
-        void fetchYoutubeMeta(sections.flatMap((section) => section.tracks).filter((track) => !track.time).map((track) => track.file));
+        const homeTracks = sections.flatMap((section) => section.tracks);
+        rememberYoutubeTracks(homeTracks);
+        void fetchYoutubeMeta(homeTracks.filter((track) => !track.time).map((track) => track.file));
+        if (homeTracks[0]) youtubeSource.warmUri?.(homeTracks[0].file);
         const failures = [home, library].filter((result) => result.status === "rejected");
         if (failures.length) error = reportError((failures[0] as PromiseRejectedResult).reason);
       } else if (mode === "youtube_search") {
@@ -216,9 +219,11 @@
     } finally { playingAll = false; }
   }
 
-  function playTrack(track: YoutubeTrack) {
+  function playTrack(track: YoutubeTrack, list: YoutubeTrack[] = tracks, index = -1) {
     if (!$youtubeStatus.playbackReady) { showToast("Playback needs Deno 2.3+ or Node.js 22+ on moOde", "error"); return; }
     void PlayerActions.playUri(track.file, track);
+    const next = index >= 0 ? list[index + 1] : undefined;
+    if (next) setTimeout(() => youtubeSource.warmUri?.(next.file), 600);
   }
 
 </script>
@@ -270,7 +275,7 @@
           </div>
           {#each section.tracks as track, index (`${sectionIndex}:${track.id}:${index}`)}
             <TrackRow track={{ ...track, time: track.time || $youtubeMeta[track.id]?.time || 0 }} {index} isPlaying={$status.state === "play"} playingFile={$currentSong.file}
-              onplay={() => playTrack(track)} />
+              onplay={() => playTrack(track, section.tracks, index)} />
           {/each}
         {/each}
       {:else}
@@ -317,7 +322,7 @@
     {/snippet}
     {#snippet row({ item, index })}
         <TrackRow track={{ ...item, time: item.time || $youtubeMeta[item.id]?.time || 0 }} {index} isPlaying={$status.state === "play"} playingFile={$currentSong.file}
-          onplay={() => playTrack(item)} />
+          onplay={() => playTrack(item, tracks, index)} />
     {/snippet}
     {#snippet footer()}
       {#if hasMore}

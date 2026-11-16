@@ -16,11 +16,12 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
-from threading import RLock, Thread
+from threading import RLock, Semaphore, Thread
 import time
 from urllib.parse import urlparse, parse_qs
 
 import requests
+from requests.adapters import HTTPAdapter
 from yt_dlp import YoutubeDL
 from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
 from yt_dlp.utils import DownloadError
@@ -45,9 +46,21 @@ DEFAULT_SETTINGS = {
 }
 MUTATIONS = {"save_auth", "start_device_auth", "poll_device_auth", "disconnect", "save_settings", "rate_song", "prepare_track"}
 AUDIO_CHUNK_SIZE = 1024 * 1024
+AUDIO_HEAD_BYTES = 256 * 1024
+AUDIO_HEAD_FRESH_SECONDS = 600
+VISITOR_DATA_TTL_SECONDS = 1800
+_DEFAULT_YTDLP_CLASS = YoutubeDL
+_DEFAULT_REQUESTS_GET = requests.get
 # Upstream disables this cache because it has no rotation. Keep it bounded here
 # so the Pi does not parse the entire YouTube player for every selected song.
 EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+
+
+def cdn_get(bridge, url, **kwargs):
+    if requests.get is not _DEFAULT_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    session = getattr(bridge, "cdn_session", None)
+    return (session.get if session is not None else requests.get)(url, **kwargs)
 
 
 def trim_player_cache(storage):
@@ -321,6 +334,14 @@ class MusicBridge:
         self.client = None
         self.public_client = None
         self.http_session = requests.Session()
+        self.cdn_session = requests.Session()
+        self.cdn_session.mount("https://", HTTPAdapter(pool_connections=16, pool_maxsize=32))
+        self.head_slots = Semaphore(3)
+        self.extractor_lock = RLock()
+        self.fast_ydl = None
+        self.fast_ydl_visitor = None
+        self.visitor_value = ""
+        self.visitor_expires = 0.0
         self.oauth_account_name = None
         self.headers = None
         self.pending_oauth = None
@@ -330,13 +351,62 @@ class MusicBridge:
         self.runtime = runtime_info()
         self.settings = validate_settings(read_json(self.settings_file, DEFAULT_SETTINGS))
 
-    def extractor_options(self):
+    def get_visitor_data(self, refresh=False):
+        now = time.monotonic()
+        if not refresh and self.visitor_value and now < self.visitor_expires:
+            return self.visitor_value
+        if self.public_client is None and YoutubeDL is not _DEFAULT_YTDLP_CLASS:
+            return ""
+        try:
+            with self.lock:
+                if refresh:
+                    self.public_client = None
+                value = str(self.public_api().headers.get("X-Goog-Visitor-Id") or "").strip()
+        except Exception:
+            return self.visitor_value
+        if value:
+            self.visitor_value = value
+            self.visitor_expires = now + VISITOR_DATA_TTL_SECONDS
+        return self.visitor_value
+
+    def close_fast_extractor(self):
+        with self.extractor_lock:
+            ydl, self.fast_ydl, self.fast_ydl_visitor = self.fast_ydl, None, None
+            if ydl is not None:
+                try:
+                    ydl.close()
+                except Exception:
+                    pass
+
+    def extractor_options(self, visitor_data=None):
         name, path = self.runtime
-        return {"format": "bestaudio[ext=m4a]/bestaudio", "quiet": True, "no_warnings": True,
-                "noplaylist": True, "socket_timeout": 15, "retries": 1,
+        youtube_args = {
+            "player_client": ["visionos"],
+            "player_skip": ["webpage", "configs", "initial_data", "js"],
+            "skip": ["hls", "dash"],
+        }
+        if visitor_data:
+            youtube_args["visitor_data"] = [visitor_data]
+        return {"format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio",
+                "quiet": True, "no_warnings": True, "noplaylist": True, "allowed_extractors": ["youtube"],
+                "socket_timeout": 12, "retries": 1,
                 "cachedir": str(self.storage / "extractor-cache"),
-                "extractor_args": {"youtube": {"player_skip": ["webpage"]}},
+                "extractor_args": {"youtube": youtube_args},
                 "js_runtimes": {name: {"path": path}}, "logger": ExtractorLogger()}
+
+    def warm_runtime(self):
+        if not self.runtime:
+            return
+        if self.runtime[0] == "deno":
+            warm_player_cache({**self.extractor_options(), "extractor_args": {}})
+        try:
+            visitor = self.get_visitor_data()
+            with self.extractor_lock:
+                if self.fast_ydl is None and YoutubeDL is _DEFAULT_YTDLP_CLASS:
+                    self.fast_ydl = YoutubeDL(self.extractor_options(visitor))
+                    self.fast_ydl_visitor = visitor
+        except Exception:
+            pass
 
     @staticmethod
     def make_client(headers):
@@ -846,6 +916,7 @@ class MusicBridge:
             self.pending_oauth = None
             self.oauth_account_name = None
             self.client = self.headers = None
+            self.close_fast_extractor()
             self.meta.clear()
             with self.audio_lock:
                 self.audio_cache.clear()
@@ -900,7 +971,34 @@ class MusicBridge:
             for video_id in ids:
                 valid_id(video_id, video=True)
             result = {}
-            for video_id in ids:
+            missing = []
+            with self.metadata_lock:
+                for video_id in ids:
+                    cached = self.meta.get(video_id)
+                    if cached and cached.get("time"):
+                        result[video_id] = dict(cached)
+                    else:
+                        missing.append(video_id)
+            if missing and self.has_oauth_session():
+                unique_missing = list(dict.fromkeys(missing))
+                vdata = self.data_api_request("videos", {"part": "snippet,contentDetails", "id": ",".join(unique_missing)})
+                by_id = {v["id"]: v for v in (vdata.get("items") or []) if isinstance(v, dict) and v.get("id")}
+                for video_id in unique_missing:
+                    item = by_id.get(video_id)
+                    if not item:
+                        result[video_id] = None
+                        continue
+                    parsed = data_api_video_item(item)
+                    with self.metadata_lock:
+                        cached = self.meta.get(video_id)
+                        if cached and parsed.get("duration_seconds"):
+                            updated = {**cached, "time": int(parsed["duration_seconds"])}
+                            self.meta[video_id] = updated
+                            result[video_id] = dict(updated)
+                            continue
+                    result[video_id] = self.track(parsed)
+                return {video_id: result.get(video_id) for video_id in ids}
+            for video_id in missing:
                 try:
                     result[video_id] = self.get_meta(video_id)
                 except ApiError as error:
@@ -1044,6 +1142,95 @@ class MusicBridge:
             return {"status": "ok"}
         raise ApiError(400, "Unknown YouTube Music action")
 
+    @staticmethod
+    def _apply_browser_cookies(downloader, auth_headers):
+        if auth_headers and auth_headers.get("cookie"):
+            cookies = SimpleCookie()
+            cookies.load(auth_headers["cookie"])
+            for key, morsel in cookies.items():
+                downloader.cookiejar.set_cookie(Cookie(0, key, morsel.value, None, False, ".youtube.com", True,
+                                                       True, "/", True, True, None, True, None, None, {}))
+
+    def _extract_audio_info(self, watch_url, auth_headers):
+        if YoutubeDL is _DEFAULT_YTDLP_CLASS:
+            visitor = self.get_visitor_data()
+            with self.extractor_lock:
+                try:
+                    if self.fast_ydl is None or self.fast_ydl_visitor != visitor:
+                        self.close_fast_extractor()
+                        self.fast_ydl = YoutubeDL(self.extractor_options(visitor))
+                        self.fast_ydl_visitor = visitor
+                    info = self.fast_ydl.extract_info(watch_url, download=False)
+                    if info and info.get("url") and info.get("vcodec") == "none":
+                        return info
+                except DownloadError:
+                    self.close_fast_extractor()
+                    refreshed = self.get_visitor_data(refresh=True)
+                    if refreshed and refreshed != visitor:
+                        try:
+                            self.fast_ydl = YoutubeDL(self.extractor_options(refreshed))
+                            self.fast_ydl_visitor = refreshed
+                            info = self.fast_ydl.extract_info(watch_url, download=False)
+                            if info and info.get("url") and info.get("vcodec") == "none":
+                                return info
+                        except DownloadError:
+                            self.close_fast_extractor()
+            full_opts = {**self.extractor_options(), "format": "bestaudio[ext=m4a]/bestaudio",
+                         "extractor_args": {}, "socket_timeout": 15}
+            with YoutubeDL(full_opts) as downloader:
+                self._apply_browser_cookies(downloader, auth_headers)
+                try:
+                    return downloader.extract_info(watch_url, download=False)
+                except DownloadError:
+                    raise ApiError(502, "No playable audio found for this track") from None
+
+        with YoutubeDL(self.extractor_options(self.get_visitor_data())) as downloader:
+            self._apply_browser_cookies(downloader, auth_headers)
+            try:
+                return downloader.extract_info(watch_url, download=False)
+            except DownloadError:
+                # Some restricted videos need data from the full watch page.
+                downloader.params["extractor_args"] = {}
+                try:
+                    return downloader.extract_info(watch_url, download=False)
+                except DownloadError:
+                    raise ApiError(502, "No playable audio found for this track") from None
+
+    def _prefetch_audio_head(self, entry):
+        size = entry.get("size") or 0
+        if size <= 0 or not self.head_slots.acquire(blocking=False):
+            return
+        end = min(size - 1, AUDIO_HEAD_BYTES - 1)
+        resp = None
+        try:
+            headers = {**entry["headers"], "Accept-Encoding": "identity", "Range": f"bytes=0-{end}"}
+            resp = cdn_get(self, entry["url"], headers=headers, stream=True, timeout=(5, 10))
+            if resp.status_code == 403:
+                with self.audio_lock:
+                    entry["expires"] = 0
+                return
+            if resp.status_code != 206 or resp.headers.get("Content-Range") != f"bytes 0-{end}/{size}":
+                return
+            buf = bytearray()
+            for chunk in resp.iter_content(16384):
+                buf.extend(chunk)
+                if len(buf) > end + 1:
+                    return
+            if len(buf) == end + 1:
+                with self.audio_lock:
+                    entry["head"] = bytes(buf)
+                    entry["head_at"] = time.monotonic()
+                    entry["content_type"] = resp.headers.get("Content-Type", "audio/mp4")
+                    for old in list(self.audio_cache.values())[:-12]:
+                        old.pop("head", None)
+                        old.pop("head_at", None)
+        except Exception:
+            pass
+        finally:
+            if resp is not None:
+                resp.close()
+            self.head_slots.release()
+
     def audio(self, video_id, refresh=False):
         valid_id(video_id, video=True)
         auth_headers = read_json(self.auth_file, None)
@@ -1063,49 +1250,41 @@ class MusicBridge:
                 cached = self.audio_cache.get(video_id)
                 if cached and cached["expires"] > time.monotonic() and not refresh:
                     return cached
-            with YoutubeDL(self.extractor_options()) as downloader:
-                if auth_headers and auth_headers.get("cookie"):
-                    cookies = SimpleCookie()
-                    cookies.load(auth_headers["cookie"])
-                    for key, morsel in cookies.items():
-                        downloader.cookiejar.set_cookie(Cookie(0, key, morsel.value, None, False, ".youtube.com", True,
-                                                             True, "/", True, True, None, True, None, None, {}))
-                watch_url = f"https://music.youtube.com/watch?v={video_id}"
-                try:
-                    info = downloader.extract_info(watch_url, download=False)
-                except DownloadError:
-                    # Some restricted videos need data from the full watch page.
-                    downloader.params["extractor_args"] = {}
-                    try:
-                        info = downloader.extract_info(watch_url, download=False)
-                    except DownloadError:
-                        raise ApiError(502, "No playable audio found for this track") from None
-                if not info or not info.get("url") or info.get("vcodec") != "none":
-                    raise ApiError(502, "No playable audio found for this track")
-                url = urlparse(info["url"])
-                if url.scheme != "https" or not (url.hostname or "").endswith(".googlevideo.com"):
-                    raise ApiError(502, "Unsupported YouTube audio URL")
-                try:
-                    expires = int(parse_qs(url.query).get("expire", ["0"])[0])
-                    ttl = max(30, min(3600, expires - time.time() - 120)) if expires else 1800
-                except (TypeError, ValueError):
-                    ttl = 1800
-                with self.metadata_lock:
-                    cached_meta = self.meta.get(video_id)
-                    track = {**(cached_meta or {"id": video_id, "file": self.stream_url(video_id), "service": "youtube",
-                             "title": info.get("track") or info.get("title") or "Untitled",
-                             "artist": info.get("artist") or info.get("uploader") or "", "album": info.get("album") or "",
-                             "image": info.get("thumbnail"), "genre": "", "track": ""}),
-                             "time": int(info.get("duration") or (cached_meta or {}).get("time") or 0)}
-                    self.meta[video_id] = track
-                result = {"url": info["url"], "headers": info.get("http_headers") or {}, "track": track,
-                          "size": info.get("filesize") or 0, "expires": time.monotonic() + ttl}
+            watch_url = f"https://music.youtube.com/watch?v={video_id}"
+            info = self._extract_audio_info(watch_url, auth_headers)
+            if not info or not info.get("url") or info.get("vcodec") != "none":
+                raise ApiError(502, "No playable audio found for this track")
+            url = urlparse(info["url"])
+            if url.scheme != "https" or not (url.hostname or "").endswith(".googlevideo.com"):
+                raise ApiError(502, "Unsupported YouTube audio URL")
+            query = parse_qs(url.query)
+            try:
+                expires = int(query.get("expire", ["0"])[0])
+                ttl = max(30, min(3600, expires - time.time() - 120)) if expires else 1800
+            except (TypeError, ValueError):
+                ttl = 1800
+            try:
+                size = int(info.get("filesize") or query.get("clen", ["0"])[0] or 0)
+            except (TypeError, ValueError):
+                size = 0
+            with self.metadata_lock:
+                cached_meta = self.meta.get(video_id)
+                track = {**(cached_meta or {"id": video_id, "file": self.stream_url(video_id), "service": "youtube",
+                         "title": info.get("track") or info.get("title") or "Untitled",
+                         "artist": info.get("artist") or info.get("uploader") or "", "album": info.get("album") or "",
+                         "image": info.get("thumbnail"), "genre": "", "track": ""}),
+                         "time": int(info.get("duration") or (cached_meta or {}).get("time") or 0)}
+                self.meta[video_id] = track
+            result = {"url": info["url"], "headers": info.get("http_headers") or {}, "track": track,
+                      "size": size, "expires": time.monotonic() + ttl}
             with self.audio_lock:
                 self.audio_cache[video_id] = result
                 self.audio_cache.move_to_end(video_id)
                 while len(self.audio_cache) > 100:
                     removed, _ = self.audio_cache.popitem(last=False)
                     self.audio_jobs.pop(removed, None)
+            if YoutubeDL is _DEFAULT_YTDLP_CLASS and requests.get is _DEFAULT_REQUESTS_GET and size > 0:
+                Thread(target=self._prefetch_audio_head, args=(result,), daemon=True).start()
             trim_player_cache(self.storage)
             return result
 
@@ -1187,7 +1366,7 @@ class Handler(BaseHTTPRequestHandler):
                 nonlocal audio
                 for attempt in range(2):
                     headers = {**audio["headers"], "Accept-Encoding": "identity", "Range": f"bytes={first}-{last}"}
-                    chunk = requests.get(audio["url"], headers=headers, stream=True, timeout=(10, 20))
+                    chunk = cdn_get(self.server.bridge, audio["url"], headers=headers, stream=True, timeout=(10, 20))
                     if chunk.status_code != 403 or attempt > 0:
                         return chunk
                     chunk.close()
@@ -1200,16 +1379,30 @@ class Handler(BaseHTTPRequestHandler):
                 if response.status_code != 206 or not total:
                     raise ApiError(502, "YouTube audio does not support seeking")
                 size = int(total[1])
+                audio["size"] = size
                 response.close()
                 response = None
             first, last, status = audio_byte_range(range_value, size)
-            # Open-ended requests are throttled by YouTube. Read bounded ranges
-            # while exposing a complete, seekable response to MPD.
-            response = open_chunk(first, min(last, first + AUDIO_CHUNK_SIZE - 1))
-            if response.status_code != 206:
-                raise ApiError(502, "YouTube audio is unavailable")
+            head = audio.get("head")
+            head_fresh = (
+                self.command != "HEAD"
+                and isinstance(head, (bytes, bytearray))
+                and len(head) > first
+                and (time.monotonic() - (audio.get("head_at") or 0)) < AUDIO_HEAD_FRESH_SECONDS
+            )
+            if head_fresh:
+                content_type = audio.get("content_type") or "audio/mp4"
+                prefix = head[first:min(last + 1, len(head))]
+            else:
+                # Open-ended requests are throttled by YouTube. Read bounded ranges
+                # while exposing a complete, seekable response to MPD.
+                response = open_chunk(first, min(last, first + AUDIO_CHUNK_SIZE - 1))
+                if response.status_code != 206:
+                    raise ApiError(502, "YouTube audio is unavailable")
+                content_type = response.headers.get("Content-Type", "audio/mp4")
+                prefix = b""
             self.send_response(status)
-            self.send_header("Content-Type", response.headers.get("Content-Type", "audio/mp4"))
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(last - first + 1))
             self.send_header("Accept-Ranges", "bytes")
             if status == 206:
@@ -1221,6 +1414,10 @@ class Handler(BaseHTTPRequestHandler):
             started = True
             if self.command != "HEAD":
                 position = first
+                if prefix:
+                    self.wfile.write(prefix)
+                    self.wfile.flush()
+                    position += len(prefix)
                 retries = 0
                 while position <= last:
                     chunk_end = min(last, position + AUDIO_CHUNK_SIZE - 1)
@@ -1231,7 +1428,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(502, "YouTube returned an incomplete audio range")
                     previous = position
                     try:
-                        for chunk in response.iter_content(65536):
+                        for chunk in response.iter_content(16384):
                             if position + len(chunk) > chunk_end + 1:
                                 raise ApiError(502, "Invalid YouTube audio range length")
                             self.wfile.write(chunk)
@@ -1269,8 +1466,8 @@ def main():
     logging.basicConfig(level=logging.INFO)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.bridge = MusicBridge(args.storage, args.port)
-    if server.bridge.runtime and server.bridge.runtime[0] == "deno":
-        Thread(target=warm_player_cache, args=(server.bridge.extractor_options(),), daemon=True).start()
+    if server.bridge.runtime:
+        Thread(target=server.bridge.warm_runtime, daemon=True).start()
     server.serve_forever()
 
 
