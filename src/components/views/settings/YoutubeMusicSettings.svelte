@@ -6,7 +6,7 @@
   import Toggle from "../../ui/Toggle.svelte";
   import Input from "../../ui/Input.svelte";
   import Button from "../../ui/Button.svelte";
-  import { YoutubeApi } from "../../../lib/youtube";
+  import { YoutubeApi, YoutubeApiError } from "../../../lib/youtube";
   import { YoutubeService } from "../../../lib/youtubeService";
   import { isYoutubeEnabled, youtubeStatus, youtubeSettingsVersion } from "../../../lib/stores/youtube";
   import { showToast } from "../../../lib/store";
@@ -118,7 +118,12 @@
     if (seq !== loadSequence) return;
     if (status.status === "fulfilled") youtubeStatus.set(status.value);
     else {
-      youtubeStatus.set({ authorized: false, playbackReady: false });
+      const details = status.reason instanceof YoutubeApiError ? status.reason.details : undefined;
+      youtubeStatus.update((prev) => ({
+        authorized: false,
+        playbackReady: typeof details?.playbackReady === "boolean" ? details.playbackReady : prev.playbackReady,
+        hasOAuthClient: typeof details?.hasOAuthClient === "boolean" ? details.hasOAuthClient : prev.hasOAuthClient,
+      }));
       error = status.reason instanceof Error ? status.reason.message : "YouTube Music bridge is unavailable";
     }
     if (settings.status === "fulfilled") {
@@ -192,6 +197,12 @@
               : ""}
         </p>
       {/if}
+      {#if $youtubeStatus.authorized && $youtubeStatus.authMethod === "oauth" && $youtubeStatus.refreshExpiresAt}
+        <p class="error" role="status">
+          Testing-mode Google token expires on {new Date($youtubeStatus.refreshExpiresAt * 1000).toLocaleDateString()}.
+          Publish your app to <strong>In production</strong> in Google Cloud Console → OAuth consent screen → Audience, then reconnect to prevent 7-day disconnects.
+        </p>
+      {/if}
       {#if error}
         <p class="error" role="alert">{error}</p>
         <Button variant="secondary" size="sm" disabled={loading} onclick={loadConnection}>Retry connection</Button>
@@ -247,8 +258,9 @@
       {/if}
       <p class="hint">
         In <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer">Google Cloud Console</a>,
-        enable <strong>YouTube Data API v3</strong> and create an OAuth client ID of type <strong>TVs and Limited Input devices</strong>.
-        Tokens refresh automatically on the device.
+        enable <strong>YouTube Data API v3</strong>, set the OAuth consent screen to <strong>In production</strong>
+        (otherwise Google expires refresh tokens every 7 days), and create an OAuth client ID of type
+        <strong>TVs and Limited Input devices</strong>. Tokens refresh automatically on the device.
       </p>
 
       <div class="separator"></div>

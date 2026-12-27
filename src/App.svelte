@@ -47,7 +47,7 @@
     ApiActions.loadRadioStations();
 
     if (get(isYoutubeEnabled)) {
-      void YoutubeService.checkAuth().then((connected) => {
+      void YoutubeService.checkAuth(true).then((connected) => {
         if (connected) void YoutubeService.syncFavorites();
       });
     }

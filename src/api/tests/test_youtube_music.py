@@ -443,6 +443,185 @@ class BridgeTests(unittest.TestCase):
         rated = bridge.dispatch("rate_song", {"id": ID, "rating": "LIKE"}, "POST")
         self.assertEqual(rated["status"], "ok")
 
+    def test_oauth_refresh_invalid_grant_returns_401_with_client_details_not_keyerror(self):
+        bridge = youtube.MusicBridge(self.temp.name)
+        creds = {"client_id": "cid.apps.googleusercontent.com", "client_secret": "GOCSPX-secret"}
+        expired_token = {
+            "scope": youtube.GOOGLE_YOUTUBE_SCOPE,
+            "token_type": "Bearer",
+            "access_token": "ya29.old-access",
+            "refresh_token": "1//expired-refresh",
+            "expires_at": 1,
+            "expires_in": 3599,
+        }
+        youtube.atomic_json(bridge.oauth_client_file, creds)
+        youtube.atomic_json(bridge.oauth_file, expired_token)
+
+        bad_grant = Mock(status_code=400)
+        bad_grant.json.return_value = {
+            "error": "invalid_grant",
+            "error_description": "Token has been expired or revoked.",
+        }
+        client = bridge.api()
+        client._token.credentials._session.post = Mock(return_value=bad_grant)
+
+        with self.assertRaises(youtube.ApiError) as status_err:
+            bridge.dispatch("status", {})
+        self.assertEqual(status_err.exception.status, 401)
+        self.assertIn("In production", str(status_err.exception))
+        self.assertEqual(status_err.exception.details["hasOAuthClient"], True)
+        self.assertEqual(status_err.exception.details["authMethod"], "oauth")
+        self.assertNotIn("1//expired-refresh", str(status_err.exception))
+        self.assertNotIn("GOCSPX-secret", str(status_err.exception))
+
+        # Subsequent library call must also fail cleanly with 401 (never KeyError -> 502).
+        client2 = bridge.api()
+        client2._token.credentials._session.post = Mock(return_value=bad_grant)
+        with self.assertRaises(youtube.ApiError) as pl_err:
+            bridge.dispatch("get_playlists", {})
+        self.assertEqual(pl_err.exception.status, 401)
+
+    def test_oauth_refresh_transient_503_does_not_disconnect_session(self):
+        bridge = youtube.MusicBridge(self.temp.name)
+        creds = {"client_id": "cid.apps.googleusercontent.com", "client_secret": "GOCSPX-secret"}
+        expiring_token = {
+            "scope": youtube.GOOGLE_YOUTUBE_SCOPE,
+            "token_type": "Bearer",
+            "access_token": "ya29.old-access",
+            "refresh_token": "1//valid-refresh",
+            "expires_at": 1,
+            "expires_in": 3599,
+        }
+        youtube.atomic_json(bridge.oauth_client_file, creds)
+        youtube.atomic_json(bridge.oauth_file, expiring_token)
+        bridge.oauth_account_name = "Dmitry"
+
+        outage = Mock(status_code=503)
+        outage.json.side_effect = ValueError("HTML gateway error")
+        client = bridge.api()
+        client._token.credentials._session.post = Mock(return_value=outage)
+
+        with self.assertRaises(youtube.ApiError) as err:
+            bridge.dispatch("status", {})
+        self.assertEqual(err.exception.status, 502)
+        self.assertIs(bridge.client, client)
+        self.assertEqual(bridge.oauth_account_name, "Dmitry")
+
+    def test_oauth_data_api_401_forces_atomic_refresh_with_rotated_token_and_retries(self):
+        bridge = youtube.MusicBridge(self.temp.name)
+        creds = {"client_id": "cid.apps.googleusercontent.com", "client_secret": "GOCSPX-secret"}
+        # Simulate Raspberry Pi clock behind real time: expires_at looks future locally,
+        # but Google Data API rejects the stale access token with 401.
+        stale_token = {
+            "scope": youtube.GOOGLE_YOUTUBE_SCOPE,
+            "token_type": "Bearer",
+            "access_token": "ya29.stale-access",
+            "refresh_token": "1//old-refresh",
+            "expires_at": int(youtube.time.time()) + 3000,
+            "expires_in": 3599,
+        }
+        youtube.atomic_json(bridge.oauth_client_file, creds)
+        youtube.atomic_json(bridge.oauth_file, stale_token)
+
+        refreshed = Mock(status_code=200)
+        refreshed.json.return_value = {
+            "access_token": "ya29.fresh-access",
+            "refresh_token": "1//rotated-refresh",
+            "expires_in": 3599,
+            "token_type": "Bearer",
+        }
+        client = bridge.api()
+        client._token.credentials._session.post = Mock(return_value=refreshed)
+
+        unauth_resp = Mock(status_code=401, content=b'{"error":{"code":401}}')
+        unauth_resp.json.return_value = {"error": {"code": 401}}
+        ok_resp = Mock(status_code=200, content=b'{"items":[]}')
+        ok_resp.json.return_value = {"items": [{"snippet": {"title": "Dmitry"}}]}
+        seen_auth = []
+
+        def fake_request(method, url, params=None, headers=None, timeout=None):
+            seen_auth.append(headers["Authorization"])
+            return unauth_resp if len(seen_auth) == 1 else ok_resp
+
+        bridge.http_session.request = Mock(side_effect=fake_request)
+        data = bridge.data_api_request("channels", {"part": "snippet", "mine": "true"})
+        self.assertEqual(data["items"][0]["snippet"]["title"], "Dmitry")
+        self.assertEqual(seen_auth, ["Bearer ya29.stale-access", "Bearer ya29.fresh-access"])
+        persisted = json.loads(bridge.oauth_file.read_text())
+        self.assertEqual(persisted["access_token"], "ya29.fresh-access")
+        self.assertEqual(persisted["refresh_token"], "1//rotated-refresh")
+        self.assertEqual(bridge.oauth_file.stat().st_mode & 0o777, 0o600)
+
+    def test_oauth_public_catalog_403_does_not_expire_oauth_session(self):
+        bridge = youtube.MusicBridge(self.temp.name)
+        creds = {"client_id": "cid.apps.googleusercontent.com", "client_secret": "GOCSPX-secret"}
+        token = {
+            "scope": youtube.GOOGLE_YOUTUBE_SCOPE,
+            "token_type": "Bearer",
+            "access_token": "ya29.ok",
+            "refresh_token": "1//ok",
+            "expires_at": int(youtube.time.time()) + 3000,
+            "expires_in": 3599,
+        }
+        youtube.atomic_json(bridge.oauth_client_file, creds)
+        youtube.atomic_json(bridge.oauth_file, token)
+        oauth_client = Mock()
+        oauth_client.get_album.side_effect = youtube.YTMusicServerError("Server returned HTTP 400: Bad Request.")
+        public_client = Mock()
+        public_client.get_album.side_effect = youtube.YTMusicServerError("Server returned HTTP 403: Forbidden.")
+        bridge.oauth_client_factory = lambda path, c: oauth_client
+        bridge.public_client_factory = lambda: public_client
+        bridge.client = oauth_client
+
+        with self.assertRaises(youtube.ApiError) as err:
+            bridge.dispatch("get_album", {"id": "MPREb_private"})
+        self.assertEqual(err.exception.status, 502)
+        self.assertIs(bridge.client, oauth_client)
+
+    def test_oauth_status_surfaces_testing_mode_expiry_and_clears_on_disconnect(self):
+        oauth_creds = Mock()
+        oauth_creds.get_code.return_value = {
+            "device_code": "dev-exp",
+            "user_code": "TEST-7DAY",
+            "verification_url": "https://www.google.com/device",
+            "expires_in": 1800,
+            "interval": 5,
+        }
+        oauth_creds.token_from_code.return_value = {
+            "access_token": "ya29.test",
+            "refresh_token": "1//test",
+            "expires_in": 3599,
+            "refresh_token_expires_in": 604799,
+        }
+        oauth_client = Mock()
+        oauth_client.get_account_info.return_value = {"accountName": "Test User"}
+        bridge = youtube.MusicBridge(
+            self.temp.name,
+            oauth_credentials_factory=lambda cid, secret: oauth_creds,
+            oauth_client_factory=lambda path, c: oauth_client,
+        )
+        bridge.dispatch("start_device_auth", {"clientId": "cid", "clientSecret": "csecret"}, "POST")
+        done = bridge.dispatch("poll_device_auth", {}, "POST")
+        self.assertIsInstance(done.get("refreshExpiresAt"), int)
+        status = bridge.dispatch("status", {})
+        self.assertEqual(status.get("refreshExpiresAt"), done["refreshExpiresAt"])
+        bridge.dispatch("disconnect", {}, "POST")
+        self.assertFalse(bridge.oauth_meta_file.exists())
+
+    def test_warm_runtime_does_not_launch_deno_player_cache(self):
+        self.bridge.runtime = ("deno", "/opt/wave-youtube/deno")
+        with patch.object(youtube.youtube_solver, "warm_player_cache") as warm_cache, \
+             patch.object(self.bridge, "get_visitor_data", return_value=""), \
+             patch.object(youtube, "YoutubeDL") as ydl:
+            self.bridge.warm_runtime()
+        warm_cache.assert_not_called()
+        ydl.assert_not_called()
+
+    def test_disconnect_closes_solver_worker(self):
+        with patch.object(youtube.youtube_solver.worker, "close") as close_worker:
+            self.bridge.dispatch("disconnect", {}, "POST")
+        close_worker.assert_called_once()
+
 
 class AudioRelayTests(unittest.TestCase):
     def handler(self, method="GET", range_value=None):

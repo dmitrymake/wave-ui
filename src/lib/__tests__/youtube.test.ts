@@ -44,10 +44,15 @@ describe("YouTube Music API", () => {
     expect(url).not.toContain("session");
   });
   it("distinguishes expired sessions from transport/proxy failures", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "Session expired" }), { status: 401 })));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      error: "Session expired",
+      hasOAuthClient: true,
+      playbackReady: true,
+    }), { status: 401 })));
     const error = await YoutubeApi.status().catch((e: unknown) => e);
     expect(isYoutubeAuthError(error)).toBe(true);
     expect(error).toBeInstanceOf(YoutubeApiError);
+    expect((error as YoutubeApiError).details).toMatchObject({ hasOAuthClient: true, playbackReady: true });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("<html>Missing endpoint</html>")));
     await expect(YoutubeApi.status()).rejects.toThrow("bridge is unavailable");
   });

@@ -373,6 +373,18 @@
     const next = index >= 0 ? list[index + 1] : undefined;
     if (next) setTimeout(() => youtubeSource.warmUri?.(next.file), 600);
   }
+  let recheckingAuth = $state(false);
+
+  async function retryConnection() {
+    if (recheckingAuth) return;
+    recheckingAuth = true;
+    try {
+      const ok = await YoutubeService.checkAuth();
+      if (ok) void YoutubeService.syncFavorites();
+    } finally {
+      recheckingAuth = false;
+    }
+  }
 </script>
 
 {#if !$youtubeStatus.authorized}
@@ -380,7 +392,12 @@
     <div class="not-connected content-padded">
       <h2>YouTube Music Not Connected</h2>
       <p>Connect your Google account in Settings → Services.</p>
-      <Button variant="primary" onclick={() => assignHash("/settings")}>Open Settings</Button>
+      <div class="not-connected-actions">
+        <Button variant="primary" onclick={() => assignHash("/settings")}>Open Settings</Button>
+        <Button variant="secondary" disabled={recheckingAuth} onclick={retryConnection}>
+          {recheckingAuth ? "Checking…" : "Retry"}
+        </Button>
+      </div>
     </div>
   </div>
 {:else}
@@ -514,6 +531,7 @@
 <style>
   .not-connected { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 50vh; gap: var(--space-3); text-align: center; }
   .not-connected p { color: var(--c-text-muted); }
+  .not-connected-actions { display: flex; gap: var(--space-2); flex-wrap: wrap; justify-content: center; }
   .search-controls { display: flex; gap: var(--space-2); align-items: center; }
   .search-controls :global(.field) { flex: 1; min-width: 0; }
   select { background: var(--c-surface-input); color: var(--c-text-primary); border: var(--border-default); border-radius: var(--radius-md); padding: var(--space-2); min-height: var(--control-h-lg); max-width: 40%; font-size: var(--text-base); }

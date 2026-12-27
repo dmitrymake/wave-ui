@@ -4,11 +4,12 @@
 
 import atexit
 import json
+import logging
 import os
 from pathlib import Path
 import selectors
 import subprocess
-from threading import RLock
+from threading import RLock, Timer
 import time
 from urllib.parse import unquote
 
@@ -21,34 +22,76 @@ from yt_dlp.extractor.youtube.jsc.provider import (
 )
 
 WORKER_SCRIPT = Path(__file__).with_name("youtube-solver.js")
+DEFAULT_IDLE_TIMEOUT = 300
 
 
 class SolverWorker:
-    def __init__(self):
+    def __init__(self, idle_timeout=DEFAULT_IDLE_TIMEOUT):
         self.lock = RLock()
         self.process = None
         self.path = None
+        self.idle_timeout = idle_timeout
+        self._idle_timer = None
+        self._generation = 0
+
+    def _cancel_idle_timer(self):
+        timer, self._idle_timer = self._idle_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _arm_idle_timer(self, generation):
+        self._cancel_idle_timer()
+        if not self.idle_timeout or self.idle_timeout <= 0 or self.process is None:
+            return
+        timer = Timer(self.idle_timeout, self._expire_idle, args=(generation,))
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _expire_idle(self, generation):
+        with self.lock:
+            if self._generation != generation:
+                return
+            self._idle_timer = None
+            if self.process is None:
+                return
+            logging.info("Closing idle YouTube JavaScript solver after %ss", self.idle_timeout)
+            self.close()
 
     def close(self):
         with self.lock:
-            process, self.process = self.process, None
+            self._generation += 1
+            self._cancel_idle_timer()
+            process = self.process
             if process is None:
                 return
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-            process.stdin.close()
-            process.stdout.close()
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                for pipe in (process.stdin, process.stdout):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+            finally:
+                self.process = None
 
     def exchange(self, path, message, timeout=35):
         with self.lock:
+            self._generation += 1
+            generation = self._generation
+            self._cancel_idle_timer()
             try:
                 if self.process is None or self.process.poll() is not None or self.path != path:
                     self.close()
+                    self._generation += 1
+                    generation = self._generation
                     # No filesystem, network, environment or subprocess permissions.
                     self.process = subprocess.Popen(
                         [path, "run", *DenoJCP._DENO_BASE_OPTIONS, "--no-npm", "--cached-only", str(WORKER_SCRIPT)],
@@ -83,6 +126,7 @@ class SolverWorker:
                 result = output.decode()
                 if json.loads(result).get("type") != "result":
                     raise ValueError
+                self._arm_idle_timer(generation)
                 return result
             except (OSError, ValueError, TimeoutError):
                 self.close()

@@ -29,13 +29,14 @@ from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
 from yt_dlp.utils import DownloadError
 from ytmusicapi import OAuthCredentials, YTMusic, setup
 from ytmusicapi.auth.oauth.exceptions import BadOAuthClient, UnauthorizedOAuthClient
-from ytmusicapi.auth.oauth.token import Token
+from ytmusicapi.auth.oauth.token import RefreshingToken, Token
+from ytmusicapi.constants import OAUTH_TOKEN_URL, OAUTH_USER_AGENT
 from ytmusicapi.exceptions import YTMusicServerError, YTMusicUserError
 from ytmusicapi.models.content.enums import LikeStatus
 
 from youtube_audio import YoutubeAudioCache
 from youtube_player import YoutubeWavePlayer
-from youtube_solver import warm_player_cache
+import youtube_solver  # Registers WaveDenoJCP with yt-dlp; Deno starts lazily on demand.
 
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 BROWSE_ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
@@ -78,9 +79,117 @@ def trim_player_cache(storage):
 
 
 class ApiError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, details=None):
         super().__init__(message)
         self.status = status
+        self.details = details if isinstance(details, dict) else None
+
+
+class OAuthTokenExpired(UnauthorizedOAuthClient):
+    """Google refresh token expired or was revoked (e.g. HTTP 400 invalid_grant)."""
+
+
+class OAuthTransientError(Exception):
+    """Transient network or Google server failure while refreshing an OAuth token."""
+
+
+class WaveOAuthCredentials(OAuthCredentials):
+    """OAuthCredentials subclass that classifies non-401 refresh errors safely."""
+
+    def refresh_token(self, refresh_token):
+        response = None
+        for attempt in range(2):
+            try:
+                response = self._session.post(
+                    OAUTH_TOKEN_URL,
+                    data={
+                        "client_id": self.client_id,
+                        "client_secret": self.client_secret,
+                        "grant_type": "refresh_token",
+                        "refresh_token": refresh_token,
+                    },
+                    headers={"User-Agent": OAUTH_USER_AGENT},
+                )
+                break
+            except requests.ConnectionError as error:
+                if attempt == 0:
+                    continue
+                logging.warning("Google OAuth token refresh transport error (%s)", type(error).__name__)
+                raise OAuthTransientError("Could not reach Google OAuth to refresh token") from None
+            except requests.RequestException as error:
+                logging.warning("Google OAuth token refresh transport error (%s)", type(error).__name__)
+                raise OAuthTransientError("Could not reach Google OAuth to refresh token") from None
+
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+
+        if (
+            response.status_code == 200
+            and isinstance(payload, dict)
+            and isinstance(payload.get("access_token"), str)
+            and payload["access_token"].strip()
+        ):
+            return payload
+
+        issue = str(payload.get("error") or "").strip() if isinstance(payload, dict) else ""
+        desc = str(payload.get("error_description") or "").strip() if isinstance(payload, dict) else ""
+        logging.warning(
+            "Google OAuth token refresh failed (http=%s error=%s description=%s)",
+            response.status_code,
+            issue or "unknown",
+            desc[:200],
+        )
+        if issue == "invalid_grant":
+            raise OAuthTokenExpired(
+                "Google OAuth refresh token expired or was revoked. "
+                "Reconnect with Google in Settings, and set your Google Cloud OAuth consent screen "
+                "to In production to avoid 7-day Testing-mode expiration."
+            )
+        if issue == "invalid_client":
+            raise BadOAuthClient("Google OAuth client credentials are invalid; reconnect in Settings")
+        if issue == "unauthorized_client":
+            raise UnauthorizedOAuthClient("Google OAuth client is unauthorized for this token; reconnect in Settings")
+        if response.status_code in (400, 401, 403):
+            raise OAuthTokenExpired("Google OAuth session expired or was revoked; reconnect in Settings")
+        raise OAuthTransientError("Google OAuth token refresh failed temporarily; try again")
+
+
+class WaveRefreshingToken(RefreshingToken):
+    """RefreshingToken with atomic crash-safe persistence, refresh rotation, and force-refresh."""
+
+    REFRESH_MARGIN_SECONDS = 300
+
+    @property
+    def is_expiring(self):
+        return self.expires_at - int(time.time()) < self.REFRESH_MARGIN_SECONDS
+
+    def update(self, fresh_access):
+        access = fresh_access.get("access_token") if isinstance(fresh_access, dict) else None
+        if not isinstance(access, str) or not access.strip():
+            raise OAuthTransientError("Google OAuth refresh returned no access token")
+        try:
+            expires_in = max(60, int(fresh_access.get("expires_in") or 3599))
+        except (TypeError, ValueError):
+            expires_in = 3599
+        self.access_token = access.strip()
+        self.expires_in = expires_in
+        self.expires_at = int(time.time()) + expires_in
+        rotated = fresh_access.get("refresh_token")
+        if isinstance(rotated, str) and rotated.strip():
+            self.refresh_token = rotated.strip()
+
+    def force_refresh(self):
+        fresh = self.credentials.refresh_token(self.refresh_token)
+        self.update(fresh)
+        self.store_token()
+        return self.as_auth()
+
+    def store_token(self, path=None):
+        file_path = path if path else self.local_cache
+        if file_path:
+            atomic_json(Path(file_path), self.as_dict(), sync=True)
 
 
 def valid_id(value, video=False):
@@ -107,12 +216,15 @@ def audio_byte_range(value, size):
     return start, end, 206
 
 
-def atomic_json(path, data):
+def atomic_json(path, data, sync=False):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".wave-")
     try:
         with os.fdopen(fd, "w") as out:
             json.dump(data, out, ensure_ascii=False)
+            if sync:
+                out.flush()
+                os.fsync(out.fileno())
         os.replace(name, path)  # mkstemp creates mode 0600; never expose credentials in the web root.
     finally:
         if os.path.exists(name):
@@ -334,6 +446,7 @@ class MusicBridge:
         self.auth_file = self.storage / "browser.json"
         self.oauth_file = self.storage / "oauth.json"
         self.oauth_client_file = self.storage / "oauth_client.json"
+        self.oauth_meta_file = self.storage / "oauth_meta.json"
         self.settings_file = self.storage / "settings.json"
         self.port = port
         self.lock = RLock()  # YTMusic's requests session/context are not thread safe.
@@ -415,8 +528,6 @@ class MusicBridge:
     def warm_runtime(self):
         if not self.runtime:
             return
-        if self.runtime[0] == "deno":
-            warm_player_cache({**self.extractor_options(), "extractor_args": {}})
         try:
             visitor = self.get_visitor_data()
             with self.extractor_lock:
@@ -442,42 +553,85 @@ class MusicBridge:
     def make_oauth_credentials(client_id, client_secret):
         session = requests.Session()
         session.request = partial(session.request, timeout=(5, 20))
-        return OAuthCredentials(client_id=client_id, client_secret=client_secret, session=session)
+        return WaveOAuthCredentials(client_id=client_id, client_secret=client_secret, session=session)
 
     @staticmethod
     def make_oauth_client(oauth_file, creds):
         session = requests.Session()
         session.request = partial(session.request, timeout=(5, 20))
-        oauth_credentials = OAuthCredentials(
+        oauth_credentials = WaveOAuthCredentials(
             client_id=creds["client_id"],
             client_secret=creds["client_secret"],
             session=session,
         )
-        return YTMusic(auth=str(oauth_file), oauth_credentials=oauth_credentials, requests_session=session)
+        client = YTMusic(auth=str(oauth_file), oauth_credentials=oauth_credentials, requests_session=session)
+        token = getattr(client, "_token", None)
+        if isinstance(token, RefreshingToken):
+            client._token = WaveRefreshingToken(
+                credentials=oauth_credentials,
+                _local_cache=Path(oauth_file),
+                **token.as_dict(),
+            )
+        return client
 
     def public_api(self):
         if self.public_client is None:
             self.public_client = self.public_client_factory()
         return self.public_client
 
+    def saved_oauth_meta(self):
+        return read_json(self.oauth_meta_file, {})
+
+    def _status_error_details(self):
+        return {
+            "hasOAuthClient": self.saved_oauth_client() is not None,
+            "playbackReady": self.runtime is not None,
+            "authMethod": self.auth_method(),
+        }
+
     def data_api_request(self, endpoint, params=None, method="GET", token_source=None):
         client = token_source or self.api()
         token_obj = getattr(client, "_token", None)
         if token_obj is None:
             raise ApiError(401, "Connect YouTube Music in Settings")
-        try:
-            bearer = token_obj.as_auth()
-        except (BadOAuthClient, UnauthorizedOAuthClient):
-            self.client = None
-            self.oauth_account_name = None
-            raise ApiError(401, "YouTube Music session expired; reconnect in Settings") from None
-        response = self.http_session.request(
-            method,
-            f"{YOUTUBE_DATA_API}/{endpoint}",
-            params=params,
-            headers={"Authorization": bearer, "Accept": "application/json"},
-            timeout=(5, 20),
-        )
+        response = None
+        for attempt in range(2):
+            try:
+                if attempt == 1:
+                    if isinstance(token_obj, WaveRefreshingToken):
+                        bearer = token_obj.force_refresh()
+                    else:
+                        token_obj.expires_at = 0
+                        bearer = token_obj.as_auth()
+                else:
+                    bearer = token_obj.as_auth()
+            except OAuthTokenExpired as error:
+                self.client = None
+                self.oauth_account_name = None
+                raise ApiError(401, str(error)) from None
+            except OAuthTransientError as error:
+                raise ApiError(502, str(error)) from None
+            except (BadOAuthClient, UnauthorizedOAuthClient) as error:
+                self.client = None
+                self.oauth_account_name = None
+                raise ApiError(401, str(error) or "YouTube Music session expired; reconnect in Settings") from None
+            for net_attempt in range(2):
+                try:
+                    response = self.http_session.request(
+                        method,
+                        f"{YOUTUBE_DATA_API}/{endpoint}",
+                        params=params,
+                        headers={"Authorization": bearer, "Accept": "application/json"},
+                        timeout=(5, 20),
+                    )
+                    break
+                except requests.ConnectionError:
+                    if method == "GET" and net_attempt == 0:
+                        continue
+                    raise
+            if response.status_code == 401 and attempt == 0 and isinstance(token_obj, RefreshingToken):
+                continue
+            break
         if response.status_code == 204 or not response.content:
             return {}
         try:
@@ -507,7 +661,13 @@ class MusicBridge:
             name = account.get("accountName") if isinstance(account, dict) else None
             if name:
                 return str(name)
-        except (KeyError, YTMusicUserError, BadOAuthClient, UnauthorizedOAuthClient):
+        except OAuthTokenExpired as error:
+            raise ApiError(401, str(error)) from None
+        except OAuthTransientError as error:
+            raise ApiError(502, str(error)) from None
+        except (BadOAuthClient, UnauthorizedOAuthClient) as error:
+            raise ApiError(401, str(error) or "YouTube Music session expired; reconnect in Settings") from None
+        except (KeyError, YTMusicUserError):
             raise ApiError(401, "Google account is not signed in to YouTube Music") from None
         except YTMusicServerError:
             pass
@@ -856,20 +1016,21 @@ class MusicBridge:
             cached = self.meta.get(video_id)
             if cached and cached.get("time"):
                 return dict(cached)
-        try:
-            song = self.api().get_song(video_id).get("videoDetails") or {}
-        except YTMusicServerError:
-            if not self.has_oauth_session():
-                raise
-            song = self.public_api().get_song(video_id).get("videoDetails") or {}
-        if not song and self.has_oauth_session():
-            vdata = self.data_api_request("videos", {"part": "snippet,contentDetails", "id": video_id})
-            items = vdata.get("items") or []
-            if items:
-                raw_item = data_api_video_item(items[0])
-                track = self.track(raw_item)
-                if track:
-                    return track
+        with self.lock:
+            try:
+                song = self.api().get_song(video_id).get("videoDetails") or {}
+            except YTMusicServerError:
+                if not self.has_oauth_session():
+                    raise
+                song = self.public_api().get_song(video_id).get("videoDetails") or {}
+            if not song and self.has_oauth_session():
+                vdata = self.data_api_request("videos", {"part": "snippet,contentDetails", "id": video_id})
+                items = vdata.get("items") or []
+                if items:
+                    raw_item = data_api_video_item(items[0])
+                    track = self.track(raw_item)
+                    if track:
+                        return track
         if cached and song.get("lengthSeconds"):
             with self.metadata_lock:
                 updated = {**cached, "time": duration(song)}
@@ -962,6 +1123,15 @@ class MusicBridge:
         if issue:
             raise ApiError(502, "Google authorization failed; try again")
         token = parse_oauth_token(raw)
+        refresh_expires_at = None
+        raw_refresh_ttl = raw.get("refresh_token_expires_in")
+        if raw_refresh_ttl is not None:
+            try:
+                ttl = int(raw_refresh_ttl)
+                if ttl > 0:
+                    refresh_expires_at = int(time.time()) + ttl
+            except (TypeError, ValueError):
+                pass
         creds = pending["creds"]
         self.storage.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, temp_name = tempfile.mkstemp(dir=self.storage, prefix=".wave-oauth-")
@@ -973,8 +1143,12 @@ class MusicBridge:
             account_name = self.verify_oauth_account(candidate)
         finally:
             temp_path.unlink(missing_ok=True)
-        atomic_json(self.oauth_client_file, creds)
-        atomic_json(self.oauth_file, token)
+        atomic_json(self.oauth_client_file, creds, sync=True)
+        atomic_json(self.oauth_file, token, sync=True)
+        oauth_meta = {"accountName": account_name}
+        if refresh_expires_at is not None:
+            oauth_meta["refreshExpiresAt"] = refresh_expires_at
+        atomic_json(self.oauth_meta_file, oauth_meta, sync=True)
         self.auth_file.unlink(missing_ok=True)
         self.headers = None
         self.oauth_account_name = account_name
@@ -987,7 +1161,7 @@ class MusicBridge:
         self.player.reset_account()
         with self.audio_lock:
             self.audio_cache.clear()
-        return {
+        result = {
             "status": "authorized",
             "authorized": True,
             "authMethod": "oauth",
@@ -995,6 +1169,9 @@ class MusicBridge:
             "playbackReady": self.runtime is not None,
             "hasOAuthClient": True,
         }
+        if refresh_expires_at is not None:
+            result["refreshExpiresAt"] = refresh_expires_at
+        return result
 
     def dispatch(self, action, params, method="GET"):
         if action in MUTATIONS and method != "POST":
@@ -1024,15 +1201,29 @@ class MusicBridge:
         with self.lock:
             try:
                 return self._dispatch(action, params)
-            except (BadOAuthClient, UnauthorizedOAuthClient):
+            except ApiError as error:
+                if action == "status" and error.status == 401 and error.details is None:
+                    error.details = self._status_error_details()
+                raise
+            except OAuthTokenExpired as error:
                 self.client = None
-                raise ApiError(401, "YouTube Music session expired; reconnect in Settings") from None
+                self.oauth_account_name = None
+                details = self._status_error_details() if action == "status" else None
+                raise ApiError(401, str(error), details=details) from None
+            except OAuthTransientError as error:
+                raise ApiError(502, str(error)) from None
+            except (BadOAuthClient, UnauthorizedOAuthClient) as error:
+                self.client = None
+                self.oauth_account_name = None
+                details = self._status_error_details() if action == "status" else None
+                raise ApiError(401, str(error) or "YouTube Music session expired; reconnect in Settings", details=details) from None
             except YTMusicServerError as error:
                 code = re.search(r"HTTP (\d{3})", str(error))
                 status = int(code[1]) if code else 502
-                if status in (401, 403):
+                if status in (401, 403) and self.auth_method() != "oauth":
                     self.client = None
-                    raise ApiError(401, "YouTube Music session expired; reconnect in Settings") from None
+                    details = self._status_error_details() if action == "status" else None
+                    raise ApiError(401, "YouTube Music session expired; reconnect in Settings", details=details) from None
                 raise ApiError(429 if status == 429 else 502, "YouTube Music request failed; try again") from None
             except requests.RequestException:
                 raise ApiError(502, "Could not reach YouTube Music") from None
@@ -1044,18 +1235,20 @@ class MusicBridge:
             return self.settings
         if action == "save_settings":
             settings = validate_settings(params)
-            atomic_json(self.settings_file, settings)
+            atomic_json(self.settings_file, settings, sync=True)
             self.settings = settings
             return settings
         if action == "disconnect":
             self.auth_file.unlink(missing_ok=True)
             self.oauth_file.unlink(missing_ok=True)
+            self.oauth_meta_file.unlink(missing_ok=True)
             if params.get("clearClient") is True:
                 self.oauth_client_file.unlink(missing_ok=True)
             self.pending_oauth = None
             self.oauth_account_name = None
             self.client = self.headers = None
             self.close_fast_extractor()
+            youtube_solver.worker.close()
             self.meta.clear()
             self._persist_meta()
             self.tmpfs_audio.clear()
@@ -1076,8 +1269,9 @@ class MusicBridge:
                 raise ApiError(401, "Browser session is not signed in to YouTube Music") from None
             if not account.get("accountName"):
                 raise ApiError(401, "Browser session is not signed in to YouTube Music")
-            atomic_json(self.auth_file, headers)
+            atomic_json(self.auth_file, headers, sync=True)
             self.oauth_file.unlink(missing_ok=True)
+            self.oauth_meta_file.unlink(missing_ok=True)
             self.pending_oauth = None
             self.oauth_account_name = None
             self.headers, self.client = headers, client
@@ -1098,8 +1292,21 @@ class MusicBridge:
                 client = self.api()
                 if not self.oauth_account_name:
                     self.oauth_account_name = self.verify_oauth_account(client)
-                return {"authorized": True, "authMethod": "oauth", "accountName": self.oauth_account_name,
-                        "playbackReady": self.runtime is not None, "hasOAuthClient": has_client}
+                else:
+                    token_obj = getattr(client, "_token", None)
+                    if isinstance(token_obj, RefreshingToken) and token_obj.is_expiring:
+                        token_obj.as_auth()
+                meta = self.saved_oauth_meta()
+                result = {
+                    "authorized": True,
+                    "authMethod": "oauth",
+                    "accountName": self.oauth_account_name,
+                    "playbackReady": self.runtime is not None,
+                    "hasOAuthClient": has_client,
+                }
+                if isinstance(meta.get("refreshExpiresAt"), int) and meta["refreshExpiresAt"] > 0:
+                    result["refreshExpiresAt"] = meta["refreshExpiresAt"]
+                return result
             try:
                 account = self.api().get_account_info()
             except KeyError:
@@ -1267,7 +1474,14 @@ class MusicBridge:
                 source_api = self.public_api()
                 data = source_api.get_watch_playlist(videoId=video_id, limit=50, radio=is_radio)
             if action == "get_lyrics":
-                return (source_api.get_lyrics(data["lyrics"]) if data.get("lyrics") else None) or {"lyrics": None, "source": None}
+                if not data.get("lyrics"):
+                    return {"lyrics": None, "source": None}
+                try:
+                    return source_api.get_lyrics(data["lyrics"]) or {"lyrics": None, "source": None}
+                except YTMusicServerError:
+                    if not is_oauth or source_api is self.public_api():
+                        raise
+                    return self.public_api().get_lyrics(data["lyrics"]) or {"lyrics": None, "source": None}
             tracks, hidden = self.tracks(data.get("tracks") or [])
             return {"title": "Track radio", "tracks": tracks, "cards": [], "hiddenCount": hidden}
         if action == "rate_song":
@@ -1490,7 +1704,10 @@ class Handler(BaseHTTPRequestHandler):
             data = self.server.bridge.dispatch(payload.get("action"), payload.get("params", {}), payload.get("method", "GET"))
             self.json_response(200, data)
         except ApiError as error:
-            self.json_response(error.status, {"error": str(error)})
+            body = {"error": str(error)}
+            if error.details:
+                body.update(error.details)
+            self.json_response(error.status, body)
         except (ValueError, TypeError):
             self.json_response(400, {"error": "Invalid request"})
         except Exception as error:
@@ -1674,13 +1891,13 @@ def main():
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     server.bridge.player.start()
-    if server.bridge.runtime:
-        Thread(target=server.bridge.warm_runtime, daemon=True).start()
     try:
         server.serve_forever()
     finally:
         server.server_close()
         server.bridge.player.close()
+        server.bridge.close_fast_extractor()
+        youtube_solver.worker.close()
         lock.close()
 
 

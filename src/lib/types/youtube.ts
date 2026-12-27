@@ -54,6 +54,7 @@ export interface YoutubeStatus {
   accountName?: string;
   playbackReady: boolean;
   hasOAuthClient?: boolean;
+  refreshExpiresAt?: number;
 }
 
 export interface YoutubeDeviceAuthStart {
@@ -71,6 +72,7 @@ export interface YoutubeDeviceAuthPoll {
   accountName?: string;
   playbackReady?: boolean;
   hasOAuthClient?: boolean;
+  refreshExpiresAt?: number;
 }
 
 export interface YoutubePlaylistSource {

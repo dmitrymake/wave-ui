@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -34,6 +35,38 @@ class WorkerTests(unittest.TestCase):
         self.assertIsNotNone(process.poll())
         self.assertTrue(process.stdin.closed)
         self.assertTrue(process.stdout.closed)
+
+    def test_idle_timeout_reaps_worker_and_next_request_restarts(self):
+        idle_worker = solver.SolverWorker(idle_timeout=0.08)
+        self.addCleanup(idle_worker.close)
+        code = "import sys,json\nfor line in sys.stdin:\n print(json.dumps({'type':'result','responses':[json.loads(line)]}),flush=True)"
+        with patch.object(solver.subprocess, "Popen", self.fake_process(code)):
+            first = json.loads(idle_worker.exchange("runtime", '{"input":"one"}'))
+            first_proc = idle_worker.process
+            self.assertEqual(first["responses"][0]["input"], "one")
+            deadline = time.monotonic() + 2.0
+            while idle_worker.process is not None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertIsNone(idle_worker.process)
+            self.assertIsNotNone(first_proc.poll())
+            second = json.loads(idle_worker.exchange("runtime", '{"input":"two"}'))
+            second_proc = idle_worker.process
+        self.assertEqual(second["responses"][0]["input"], "two")
+        self.assertIsNotNone(second_proc)
+        self.assertIsNot(first_proc, second_proc)
+
+    def test_activity_extends_idle_timeout_without_restarting(self):
+        idle_worker = solver.SolverWorker(idle_timeout=0.15)
+        self.addCleanup(idle_worker.close)
+        code = "import sys,json\nfor line in sys.stdin:\n print(json.dumps({'type':'result','responses':[json.loads(line)]}),flush=True)"
+        with patch.object(solver.subprocess, "Popen", self.fake_process(code)):
+            idle_worker.exchange("runtime", '{"n":1}')
+            proc = idle_worker.process
+            for idx in range(2, 5):
+                time.sleep(0.07)
+                out = json.loads(idle_worker.exchange("runtime", json.dumps({"n": idx})))
+                self.assertEqual(out["responses"][0]["n"], idx)
+                self.assertIs(proc, idle_worker.process)
 
     def test_timeout_kills_worker_and_next_request_can_restart(self):
         with patch.object(solver.subprocess, "Popen", self.fake_process("import time;time.sleep(10)")):

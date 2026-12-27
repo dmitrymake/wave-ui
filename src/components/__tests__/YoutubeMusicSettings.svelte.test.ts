@@ -79,4 +79,31 @@ describe("YouTube Music settings OAuth Quick Connect", () => {
     const screen = render(YoutubeMusicSettings);
     await waitFor(() => expect(screen.getByRole("button", { name: "Connect with Google" })).not.toBeDisabled());
   });
+
+  it("keeps one-click reconnect enabled when status returns 401 with saved OAuth client details", async () => {
+    const { YoutubeApiError } = await import("../../lib/youtube");
+    vi.spyOn(YoutubeApi, "status").mockRejectedValue(
+      new YoutubeApiError(401, "Google OAuth refresh token expired or was revoked.", {
+        hasOAuthClient: true,
+        playbackReady: true,
+        authMethod: "oauth",
+      }),
+    );
+    const screen = render(YoutubeMusicSettings);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("refresh token expired"));
+    expect(screen.getByRole("button", { name: "Connect with Google" })).not.toBeDisabled();
+  });
+
+  it("warns when connected with a 7-day Testing-mode refresh token", async () => {
+    vi.spyOn(YoutubeApi, "status").mockResolvedValue({
+      authorized: true,
+      authMethod: "oauth",
+      accountName: "Dmitry",
+      playbackReady: true,
+      hasOAuthClient: true,
+      refreshExpiresAt: Math.floor(Date.now() / 1000) + 604800,
+    });
+    const screen = render(YoutubeMusicSettings);
+    await waitFor(() => expect(screen.getByText(/Testing-mode Google token expires/)).toBeInTheDocument());
+  });
 });

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 dmitrymake
 import { get } from "svelte/store";
-import { YoutubeApi, isYoutubeAuthError } from "./youtube";
+import { YoutubeApi, YoutubeApiError, isYoutubeAuthError } from "./youtube";
 import {
   youtubeFavorites,
   youtubeStatus,
@@ -53,13 +53,25 @@ async function stopOtherDaemons(): Promise<void> {
 }
 
 export const YoutubeService = {
-  async checkAuth(): Promise<boolean> {
+  async checkAuth(retryOnTransient = false): Promise<boolean> {
     try {
       const status = await YoutubeApi.status();
       youtubeStatus.set(status);
       return status.authorized;
-    } catch {
-      youtubeStatus.set({ authorized: false, playbackReady: false });
+    } catch (error) {
+      if (isYoutubeAuthError(error)) {
+        const details = error instanceof YoutubeApiError ? error.details : undefined;
+        youtubeStatus.update((prev) => ({
+          authorized: false,
+          playbackReady: typeof details?.playbackReady === "boolean" ? details.playbackReady : prev.playbackReady,
+          hasOAuthClient: typeof details?.hasOAuthClient === "boolean" ? details.hasOAuthClient : prev.hasOAuthClient,
+        }));
+        return false;
+      }
+      if (retryOnTransient) {
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+        return this.checkAuth(false);
+      }
       return false;
     }
   },
@@ -95,6 +107,7 @@ export const YoutubeService = {
         accountName: result.accountName,
         playbackReady: result.playbackReady ?? prev.playbackReady,
         hasOAuthClient: result.hasOAuthClient ?? true,
+        refreshExpiresAt: result.refreshExpiresAt,
       }));
       youtubeSettingsVersion.update((n) => n + 1);
       void this.syncFavorites();

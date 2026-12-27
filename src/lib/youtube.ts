@@ -12,7 +12,11 @@ import type {
 // Same-origin PHP on both HTTP and HTTPS; Vite proxies this path in development.
 export const YOUTUBE_ENDPOINT = "/wave-youtube-api.php";
 export class YoutubeApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(
+    public status: number,
+    message: string,
+    public details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = "YoutubeApiError";
   }
@@ -109,8 +113,11 @@ export const YoutubeApi = {
       throw new YoutubeApiError(response.ok ? 502 : response.status, "YouTube Music bridge is unavailable; update the moOde installation");
     }
     if (!response.ok || (isRecord(body) && "error" in body)) {
-      throw new YoutubeApiError(response.ok ? 502 : response.status,
-        isRecord(body) && typeof body.error === "string" ? body.error : "YouTube Music request failed");
+      throw new YoutubeApiError(
+        response.ok ? 502 : response.status,
+        isRecord(body) && typeof body.error === "string" ? body.error : "YouTube Music request failed",
+        isRecord(body) ? body : undefined,
+      );
     }
     if (!isRecord(body)) throw new YoutubeApiError(502, "Invalid YouTube Music response");
     return body as T;
@@ -127,6 +134,8 @@ export const YoutubeApi = {
       accountName: optionalString(value.accountName),
       playbackReady: value.playbackReady,
       hasOAuthClient: typeof value.hasOAuthClient === "boolean" ? value.hasOAuthClient : undefined,
+      refreshExpiresAt: typeof value.refreshExpiresAt === "number" && Number.isFinite(value.refreshExpiresAt)
+        ? value.refreshExpiresAt : undefined,
     };
   },
   async startDeviceAuth(clientId: string, clientSecret: string): Promise<YoutubeDeviceAuthStart> {
@@ -164,6 +173,8 @@ export const YoutubeApi = {
       accountName: optionalString(value.accountName),
       playbackReady: typeof value.playbackReady === "boolean" ? value.playbackReady : undefined,
       hasOAuthClient: typeof value.hasOAuthClient === "boolean" ? value.hasOAuthClient : undefined,
+      refreshExpiresAt: typeof value.refreshExpiresAt === "number" && Number.isFinite(value.refreshExpiresAt)
+        ? value.refreshExpiresAt : undefined,
     };
   },
   async search(query: string, filter: YoutubeSearchFilter = "songs"): Promise<YoutubeResults> {
